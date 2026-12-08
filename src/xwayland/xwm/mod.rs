@@ -1451,16 +1451,13 @@ impl X11Wm {
             .randr_get_output_primary(self.screen.root)?
             .reply()?
             .output;
-        // The new primary is remembered at once, so the OutputChange event this causes is not taken for a change made by
-        // someone else (see the RandrNotify handler). Its sequence number is not put on `sequences_to_ignore`: every event
-        // carries the number of the last request this connection made, so until the window manager made another request,
-        // every event (a client's MapRequest too) was dropped.
         let Some(output) = output else {
             if current_primary != x11rb::NONE {
                 self.conn
                     .randr_set_output_primary(self.screen.root, x11rb::NONE)?;
-                self.randr_primary = x11rb::NONE;
+                self.conn.flush()?;
             }
+            self.randr_primary = x11rb::NONE;
             return Ok(());
         };
 
@@ -1479,8 +1476,9 @@ impl X11Wm {
                 // we got our output
                 if output_xid != current_primary {
                     self.conn.randr_set_output_primary(self.screen.root, output_xid)?;
-                    self.randr_primary = output_xid;
+                    self.conn.flush()?;
                 }
+                self.randr_primary = output_xid;
                 return Ok(());
             }
         }

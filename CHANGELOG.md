@@ -372,6 +372,9 @@ blocking the compositor while they resume.
 calls `create_frame` while the session still has an active frame, as the protocol requires. Previously
 the request was accepted and the extra frame was silently added to the session.
 
+`DrmCompositor` no longer panics with "Lost track of cursor device" when mapping the cursor buffer
+fails (e.g. with `ENOMEM`). The cursor plane is skipped for that frame instead.
+
 ## 0.7.0
 
 ### Breaking changes
@@ -400,6 +403,8 @@ If `import_node` is `None` direct-scanout of client-buffers won't be used.
 -fn GbmFramebufferExporter::new(gbm: Device<A>) -> Self
 +fn GbmFramebufferExporter::new(gbm: Device<A>, import_node: Option<DrmNode>) -> Self
 ```
+
+`TabletSeat` is now stored in thread-safe user-data and can be accessed from other threads.
 
 ### Additions
 
