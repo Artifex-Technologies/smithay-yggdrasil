@@ -35,7 +35,7 @@ use crate::{
 #[cfg(feature = "wayland_frontend")]
 use super::utils::Buffer;
 use super::{
-    Color32F, Renderer,
+    Color32F, PresentationMode, Renderer,
     utils::{CommitCounter, DamageSet, OpaqueRegions},
 };
 
@@ -266,8 +266,12 @@ pub enum UnderlyingStorage<'a> {
 pub enum RenderingReason {
     /// The element buffer format is unsuited for direct scan-out
     FormatUnsupported,
+    /// The element buffer format is unsuited for async direct scan-out
+    AsyncFormatUnsupported,
     /// Element was selected for direct scan-out but failed
     ScanoutFailed,
+    /// Element was selected for async direct scan-out but failed
+    AsyncScanoutFailed,
 }
 
 /// Defines the presentation state of an element after rendering
@@ -283,6 +287,8 @@ pub enum RenderElementPresentationState {
     },
     /// The element was selected for zero-copy scan-out
     ZeroCopy,
+    /// The element was selected for zero-copy async scan-out
+    Async,
     /// The element was skipped as it is current not visible
     Skipped,
 }
@@ -568,6 +574,11 @@ pub trait Element {
     fn is_framebuffer_effect(&self) -> bool {
         false
     }
+
+    /// Hint for DRM backend on how the element should be presented
+    fn presentation_mode(&self) -> PresentationMode {
+        PresentationMode::VSync
+    }
 }
 
 /// A single render element
@@ -671,6 +682,10 @@ where
 
     fn is_framebuffer_effect(&self) -> bool {
         (*self).is_framebuffer_effect()
+    }
+
+    fn presentation_mode(&self) -> PresentationMode {
+        (*self).presentation_mode()
     }
 }
 
@@ -1109,6 +1124,19 @@ macro_rules! render_elements_internal {
                         #[$meta]
                     )*
                     Self::$body(x) => $crate::render_elements_internal!(@call is_framebuffer_effect; x)
+                ),*,
+                Self::_GenericCatcher(_) => unreachable!(),
+            }
+        }
+
+        fn presentation_mode(&self) -> $crate::backend::renderer::PresentationMode {
+            match self {
+                $(
+                    #[allow(unused_doc_comments)]
+                    $(
+                        #[$meta]
+                    )*
+                    Self::$body(x) => $crate::render_elements_internal!(@call presentation_mode; x)
                 ),*,
                 Self::_GenericCatcher(_) => unreachable!(),
             }
@@ -1801,6 +1829,10 @@ where
 
     fn is_framebuffer_effect(&self) -> bool {
         self.0.is_framebuffer_effect()
+    }
+
+    fn presentation_mode(&self) -> PresentationMode {
+        self.0.presentation_mode()
     }
 }
 
