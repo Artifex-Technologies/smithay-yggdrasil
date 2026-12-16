@@ -65,6 +65,7 @@
 use std::fmt;
 
 use tracing::{instrument, warn};
+use wayland_protocols::wp::tearing_control::v1::server::wp_tearing_control_v1::PresentationHint;
 use wayland_server::protocol::wl_surface;
 
 use crate::{
@@ -82,6 +83,7 @@ use crate::{
     wayland::{
         alpha_modifier::AlphaModifierSurfaceCachedState,
         compositor::{self, SurfaceData, TraversalAction},
+        tearing_control::TearingControlSurfaceCachedState,
     },
 };
 
@@ -232,6 +234,7 @@ pub struct WaylandSurfaceRenderElement<R: Renderer> {
     location: Point<f64, Physical>,
     alpha: f32,
     kind: Kind,
+    presentation_mode: PresentationMode,
 
     view: SurfaceView,
     buffer: Buffer,
@@ -271,6 +274,18 @@ impl<R: Renderer + ImportAll> WaylandSurfaceRenderElement<R> {
 
         let mut alpha_modifier_state = states.cached_state.get::<AlphaModifierSurfaceCachedState>();
         let alpha_multiplier = alpha_modifier_state.current().multiplier_f32().unwrap_or(1.0);
+        drop(alpha_modifier_state);
+
+        // the committed hint of wp_tearing_control, if the client attached one
+        let presentation_mode = match states
+            .cached_state
+            .get::<TearingControlSurfaceCachedState>()
+            .current()
+            .presentation_hint()
+        {
+            PresentationHint::Async => PresentationMode::Async,
+            _ => PresentationMode::VSync,
+        };
 
         let Some(data_ref) = states.data_map.get::<RendererSurfaceStateUserData>() else {
             return Ok(None);
@@ -281,6 +296,7 @@ impl<R: Renderer + ImportAll> WaylandSurfaceRenderElement<R> {
             location,
             alpha * alpha_multiplier,
             kind,
+            presentation_mode,
             &data_ref.lock().unwrap(),
         ))
     }
@@ -291,6 +307,7 @@ impl<R: Renderer + ImportAll> WaylandSurfaceRenderElement<R> {
         location: Point<f64, Physical>,
         alpha: f32,
         kind: Kind,
+        presentation_mode: PresentationMode,
         data: &RendererSurfaceState,
     ) -> Option<Self>
     where
@@ -309,6 +326,7 @@ impl<R: Renderer + ImportAll> WaylandSurfaceRenderElement<R> {
             location,
             alpha,
             kind,
+            presentation_mode,
             view: data.view()?,
             buffer,
             buffer_scale: data.buffer_scale(),
@@ -437,9 +455,8 @@ impl<R: Renderer + ImportAll> Element for WaylandSurfaceRenderElement<R> {
     }
 
     fn presentation_mode(&self) -> PresentationMode {
-        // On Wayland assume VSync as default preference
-        PresentationMode::VSync
-        // TODO: Return Async in case wp_tearing is attached to the surface
+        // VSync unless the client asked for tearing through wp_tearing_control
+        self.presentation_mode
     }
 }
 
