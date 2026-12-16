@@ -7,7 +7,6 @@
 //! #
 //! use wayland_server::{protocol::wl_surface::WlSurface, DisplayHandle};
 //! use smithay::{
-//!     delegate_tearing_control, delegate_compositor,
 //!     wayland::compositor::{self, CompositorState, CompositorClientState, CompositorHandler},
 //!     wayland::tearing_control::{TearingControlSurfaceCachedState, TearingControlState},
 //! };
@@ -18,8 +17,7 @@
 //! struct ClientState { compositor_state: CompositorClientState }
 //! impl wayland_server::backend::ClientData for ClientState {}
 //!
-//! delegate_tearing_control!(State);
-//! delegate_compositor!(State);
+//! smithay::delegate_dispatch2!(State);
 //!
 //! impl CompositorHandler for State {
 //!    fn compositor_state(&mut self) -> &mut CompositorState {
@@ -50,19 +48,20 @@
 //! ```
 
 use std::sync::{
-    atomic::{self, AtomicBool},
     Mutex,
+    atomic::{self, AtomicBool},
 };
 
 use wayland_protocols::wp::tearing_control::v1::server::{
-    wp_tearing_control_manager_v1::WpTearingControlManagerV1,
-    wp_tearing_control_v1::{self, WpTearingControlV1},
+    wp_tearing_control_manager_v1::WpTearingControlManagerV1, wp_tearing_control_v1,
 };
 use wayland_server::{
-    backend::GlobalId, protocol::wl_surface::WlSurface, Dispatch, DisplayHandle, GlobalDispatch,
+    DisplayHandle, GlobalDispatch, Resource, Weak, backend::GlobalId, protocol::wl_surface::WlSurface,
 };
 
 use super::compositor::Cacheable;
+
+use crate::wayland::GlobalData;
 
 mod dispatch;
 
@@ -132,17 +131,20 @@ impl TearingControlSurfaceData {
     }
 }
 
-/// User data of [WpTearingControlV1] object
+/// User data of `WpTearingControlV1` object
+///
+/// It holds the surface weakly: once the surface is destroyed the object is inert, as the protocol says.
 #[derive(Debug)]
-pub struct TearingControlUserData(Mutex<WlSurface>);
+pub struct TearingControlUserData(Mutex<Weak<WlSurface>>);
 
 impl TearingControlUserData {
     fn new(surface: WlSurface) -> Self {
-        Self(Mutex::new(surface))
+        Self(Mutex::new(surface.downgrade()))
     }
 
-    fn wl_surface(&self) -> WlSurface {
-        self.0.lock().unwrap().clone()
+    #[inline]
+    fn wl_surface(&self) -> Option<WlSurface> {
+        self.0.lock().unwrap().upgrade().ok()
     }
 }
 
@@ -156,12 +158,9 @@ impl TearingControlState {
     /// Regiseter new [WpTearingControlManagerV1] global
     pub fn new<D>(display: &DisplayHandle) -> TearingControlState
     where
-        D: GlobalDispatch<WpTearingControlManagerV1, ()>
-            + Dispatch<WpTearingControlManagerV1, ()>
-            + Dispatch<WpTearingControlV1, TearingControlUserData>
-            + 'static,
+        D: GlobalDispatch<WpTearingControlManagerV1, GlobalData> + 'static,
     {
-        let global = display.create_global::<D, WpTearingControlManagerV1, _>(1, ());
+        let global = display.create_global::<D, WpTearingControlManagerV1, _>(1, GlobalData);
 
         TearingControlState { global }
     }
@@ -170,33 +169,4 @@ impl TearingControlState {
     pub fn global(&self) -> GlobalId {
         self.global.clone()
     }
-}
-
-/// Macro to delegate implementation of the wp tearing control protocol
-#[macro_export]
-macro_rules! delegate_tearing_control {
-    ($(@<$( $lt:tt $( : $clt:tt $(+ $dlt:tt )* )? ),+>)? $ty: ty) => {
-        type __WpTearingControlManagerV1 =
-            $crate::reexports::wayland_protocols::wp::tearing_control::v1::server::wp_tearing_control_manager_v1::WpTearingControlManagerV1;
-        type __WpTearingControlV1 =
-            $crate::reexports::wayland_protocols::wp::tearing_control::v1::server::wp_tearing_control_v1::WpTearingControlV1;
-
-        $crate::reexports::wayland_server::delegate_global_dispatch!($(@< $( $lt $( : $clt $(+ $dlt )* )? ),+ >)? $ty:
-            [
-                __WpTearingControlManagerV1: ()
-            ] => $crate::wayland::tearing_control::TearingControlState
-        );
-
-        $crate::reexports::wayland_server::delegate_dispatch!($(@< $( $lt $( : $clt $(+ $dlt )* )? ),+ >)? $ty:
-            [
-                __WpTearingControlManagerV1: ()
-            ] => $crate::wayland::tearing_control::TearingControlState
-        );
-
-        $crate::reexports::wayland_server::delegate_dispatch!($(@< $( $lt $( : $clt $(+ $dlt )* )? ),+ >)? $ty:
-            [
-                __WpTearingControlV1: $crate::wayland::tearing_control::TearingControlUserData
-            ] => $crate::wayland::tearing_control::TearingControlState
-        );
-    };
 }
