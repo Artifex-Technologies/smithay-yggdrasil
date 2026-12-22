@@ -493,9 +493,22 @@ impl X11Surface {
                     .width(rect.size.w as u32)
                     .height(rect.size.h as u32)
                     .border_width(0);
+                // Xwayland may commit the surface between the requests for the frame and the window.
+                // For a client that picked an emulated RandR mode, it sets a viewport source of the
+                // window's size on a buffer of the frame's size: committed while the frame is already
+                // smaller than the window, that is a protocol error, which disconnects Xwayland. So
+                // hold its commits until both have changed. (During a sync request they already are,
+                // until it is finished.)
+                let hold_commits = state.pending_sync_wait_value.is_none();
+                if hold_commits {
+                    self.set_allow_commits(state, false);
+                }
                 conn.configure_window(frame, &aux)?;
                 conn.configure_window(self.window, &win_aux)?;
                 send_configure_notify(&conn, &self.window, rect, false)?;
+                if hold_commits {
+                    self.set_allow_commits(state, true);
+                }
             } else {
                 conn.configure_window(self.window, &aux)?;
             }
