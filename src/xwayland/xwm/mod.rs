@@ -1925,6 +1925,11 @@ where
                     event_sent_by_client, "ignoring UnmapNotify"
                 );
             } else if let Some(surface) = surface {
+                // The wl_surface of the mapping that ends here may still be on its way: the serial came
+                // over X11, its commit over the wayland connection did not yet. It must not be paired
+                // with the window any more, which may be mapped again by then with a surface of its own.
+                xwm.unpaired_surfaces
+                    .retain(|_, window| *window != surface.window_id());
                 xwm.client_list.retain(|w| *w != surface.window_id());
                 xwm.client_list_stacking.retain(|w| *w != surface.window_id());
                 {
