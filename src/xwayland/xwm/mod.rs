@@ -190,6 +190,7 @@ use x11rb::{
 };
 
 mod dnd;
+mod emulation;
 mod mwm;
 pub use self::mwm::*;
 pub mod settings;
@@ -210,6 +211,7 @@ mod atoms {
             // wayland-stuff
             WL_SURFACE_ID,
             WL_SURFACE_SERIAL,
+            _XWAYLAND_RANDR_EMU_MONITOR_RECTS,
 
             // private
             _SMITHAY_CLOSE_CONNECTION,
@@ -1876,17 +1878,23 @@ where
                 .find(|x| x.mapped_window_id() == Some(n.window))
                 .cloned()
             {
-                drop(_guard);
-                state.configure_notify(
-                    xwm_id,
-                    surface,
-                    geometry,
-                    if n.above_sibling == x11rb::NONE {
-                        None
-                    } else {
-                        Some(n.above_sibling)
-                    },
-                );
+                let geometry = {
+                    let mut state = surface.state.lock().unwrap();
+                    state.frame_configures.notified(n.sequence, geometry)
+                };
+                if let Some(geometry) = geometry {
+                    drop(_guard);
+                    state.configure_notify(
+                        xwm_id,
+                        surface,
+                        geometry,
+                        if n.above_sibling == x11rb::NONE {
+                            None
+                        } else {
+                            Some(n.above_sibling)
+                        },
+                    );
+                }
             } else if let Some(surface) = xwm.windows.iter().find(|x| x.window_id() == n.window).cloned() {
                 if surface.is_override_redirect() {
                     surface.state.lock().unwrap().last_configure = geometry;
@@ -1963,6 +1971,7 @@ where
                         )?;
                         if let Some(frame) = state.mapped_onto.take() {
                             conn.destroy_window(frame)?;
+                            state.frame_configures = Default::default();
                         }
                         conn.change_property32(
                             PropMode::REPLACE,
@@ -2914,6 +2923,13 @@ where
             xwm.screen.height_in_millimeters = n.mheight;
 
             xwm.dnd.update_screen(&xwm.screen)?;
+
+            if xwm.windows.iter().any(|surface| surface.has_emulated_modes()) {
+                let monitors = emulation::fetch_monitors(&conn, xwm.screen.root)?;
+                for surface in xwm.windows.iter() {
+                    surface.monitors_changed(&monitors)?;
+                }
+            }
         }
         Event::SyncAlarmNotify(n) => {
             xwm.dnd.handle_alarm(n.alarm);

@@ -22,6 +22,7 @@ use crate::{
         compositor::{self, CompositorHandler, RectangleKind, RegionAttributes, SurfaceAttributes},
         pointer_constraints::PointerConstraintsHandler,
         seat::{WaylandFocus, keyboard::enter_internal},
+        viewporter::ViewportCachedState,
     },
     xwayland::xwm::MwmHints,
 };
@@ -63,7 +64,11 @@ use x11rb::{
     x11_utils::X11Error,
 };
 
-use super::{X11Wm, XwmId, send_configure_notify};
+use super::{
+    X11Wm, XwmId,
+    emulation::{EmulatedModes, FrameConfigure, FrameConfigures, Monitor, Scaled},
+    send_configure_notify,
+};
 
 /// X11 window managed by an [`X11Wm`](super::X11Wm)
 #[derive(Debug, Clone)]
@@ -143,6 +148,12 @@ pub(crate) struct SharedSurfaceState {
     pub(super) mapped_onto: Option<X11Window>,
     pub(super) last_configure: Rectangle<i32, Logical>,
     pub(super) override_redirect: bool,
+
+    // The RandR modes Xwayland emulates for the client of this window.
+    emulated_modes: EmulatedModes,
+    // Size the X11 window was last configured with, which may be the one of an emulated mode.
+    configured_size: Option<Size<i32, Client>>,
+    pub(super) frame_configures: FrameConfigures,
 
     // The associated wl_surface.
     wl_surface: Option<WlSurface>,
@@ -373,6 +384,9 @@ impl X11Surface {
                 mapped_onto: None,
                 last_configure: geometry,
                 override_redirect,
+                emulated_modes: EmulatedModes::default(),
+                configured_size: None,
+                frame_configures: FrameConfigures::default(),
                 title: String::from(""),
                 class: String::from(""),
                 instance: String::from(""),
@@ -444,6 +458,14 @@ impl X11Surface {
                     &[wm_state, 0 /*WINDOW_NONE*/],
                 )?;
                 conn.flush()?;
+
+                if mapped {
+                    // For a client that already picked a mode, Xwayland lists the emulated modes on a
+                    // new window while it maps the frame. Read them now, not with the PropertyNotify,
+                    // so that the first configure already has the right size.
+                    drop(state);
+                    self.update_emulated_modes()?;
+                }
             }
         }
 
@@ -467,6 +489,31 @@ impl X11Surface {
         self.state.lock().unwrap().alive && self.conn.strong_count() != 0
     }
 
+    fn client_scale(&self) -> f64 {
+        self.client_scale
+            .as_ref()
+            .map(|s| s.load(Ordering::Acquire))
+            .unwrap_or(1.)
+    }
+
+    /// Returns the geometry the X11 window gets for a configure of `rect`, and whether Xwayland scales it
+    /// to the size of `rect`.
+    ///
+    /// It does that for a fullscreen window with the size of an emulated RandR mode.
+    fn client_geometry(
+        &self,
+        state: &SharedSurfaceState,
+        rect: Rectangle<i32, Logical>,
+    ) -> (Rectangle<i32, Client>, bool) {
+        let rect = rect.to_client_precise_round(self.client_scale());
+        if !state.override_redirect && state.net_state.contains(&self.atoms._NET_WM_STATE_FULLSCREEN) {
+            if let Some(size) = state.emulated_modes.size_for(rect) {
+                return (Rectangle::new(rect.loc, size), true);
+            }
+        }
+        (rect, false)
+    }
+
     /// Unconditionally configures the window and sends a configure notify.
     fn send_configure(
         &self,
@@ -475,13 +522,8 @@ impl X11Surface {
     ) -> Result<Rectangle<i32, Logical>, X11SurfaceError> {
         let rect = rect.into();
         if let Some(conn) = self.conn.upgrade() {
-            let client_scale = self
-                .client_scale
-                .as_ref()
-                .map(|s| s.load(Ordering::Acquire))
-                .unwrap_or(1.);
             let logical_rect = rect.unwrap_or(state.last_configure);
-            let rect = logical_rect.to_client_precise_round(client_scale);
+            let (rect, scaled) = self.client_geometry(state, logical_rect);
             let aux = ConfigureWindowAux::default()
                 .x(rect.loc.x)
                 .y(rect.loc.y)
@@ -495,7 +537,7 @@ impl X11Surface {
                     .border_width(0);
                 // Xwayland may commit the surface between the requests for the frame and the window.
                 // For a client that picked an emulated RandR mode, it sets a viewport source of the
-                // window's size on a buffer of the frame's size: committed while the frame is already
+                // window's size on a buffer of the frame's size: committed while the frame is
                 // smaller than the window, that is a protocol error, which disconnects Xwayland. So
                 // hold its commits until both have changed. (During a sync request they already are,
                 // until it is finished.)
@@ -503,8 +545,32 @@ impl X11Surface {
                 if hold_commits {
                     self.set_allow_commits(state, false);
                 }
-                conn.configure_window(frame, &aux)?;
-                conn.configure_window(self.window, &win_aux)?;
+                if scaled || state.frame_configures.is_scaled() {
+                    // Xwayland scales by the size of the window. So change it first, and the notify for
+                    // the frame tells, that Xwayland has started or stopped to do so.
+                    conn.configure_window(self.window, &win_aux)?;
+                    if scaled {
+                        // It checks that when one of them is moved or resized, but not when the frame is
+                        // mapped or the monitor changes. So move the frame in any case, even if it
+                        // already has the right geometry.
+                        let aside = ConfigureWindowAux::default().x(rect.loc.x + 1);
+                        let sequence = conn.configure_window(frame, &aside)?.sequence_number();
+                        state.frame_configures.sent(sequence, FrameConfigure::Aside);
+                    }
+                    let sequence = conn.configure_window(frame, &aux)?.sequence_number();
+                    let configure = if scaled {
+                        FrameConfigure::Scaled(Scaled {
+                            from: rect,
+                            to: logical_rect,
+                        })
+                    } else {
+                        FrameConfigure::Unscaled
+                    };
+                    state.frame_configures.sent(sequence, configure);
+                } else {
+                    conn.configure_window(frame, &aux)?;
+                    conn.configure_window(self.window, &win_aux)?;
+                }
                 send_configure_notify(&conn, &self.window, rect, false)?;
                 if hold_commits {
                     self.set_allow_commits(state, true);
@@ -513,6 +579,7 @@ impl X11Surface {
                 conn.configure_window(self.window, &aux)?;
             }
             conn.flush()?;
+            state.configured_size = Some(rect.size);
 
             Ok(logical_rect)
         } else {
@@ -527,6 +594,14 @@ impl X11Surface {
     ///
     /// If a pending request sync is in progress (see [`X11Surface::configure_with_sync`]), this
     /// will cancel the sync and send a configure immediately.
+    ///
+    /// If the client picked another RandR mode for the monitor a fullscreen window (see
+    /// [`X11Surface::set_fullscreen`]) covers, the X11 window gets the size of that mode instead, and
+    /// Xwayland scales it to the size of `rect`. It is configured again, when the client picks yet
+    /// another mode or the monitor changes. Compositors do not have to care, the size of the surface,
+    /// [`X11Surface::last_configure`] and the geometry passed to
+    /// [`XwmHandler::configure_notify`](super::XwmHandler::configure_notify) are the ones of `rect`. Only
+    /// a pointer that rests on the window has to be sent again, see [`X11Surface::scaled_from`].
     pub fn configure(&self, rect: impl Into<Option<Rectangle<i32, Logical>>>) -> Result<(), X11SurfaceError> {
         let rect = rect.into();
         if self.is_override_redirect() && rect.is_some() {
@@ -565,8 +640,8 @@ impl X11Surface {
     /// missed.  If not provided, it defaults to one second.  If the sync request times out,
     /// [`XwmHandler::sync_request_timeout`](super::XwmHandler::sync_request_timeout) is called.
     ///
-    /// If the client does not support the `_NET_WM_SYNC_REQUEST` protocol, or if `rect` has the
-    /// same size as the current configure and there is no sync in progress, a regular configure
+    /// If the client does not support the `_NET_WM_SYNC_REQUEST` protocol, or if `rect` does not
+    /// change the size of the X11 window and there is no sync in progress, a regular configure
     /// sequence is initiated (as if [`X11Surface::configure`] was called).
     ///
     /// This configure method is most useful during interactive window resizes, as it avoids
@@ -585,7 +660,12 @@ impl X11Surface {
             let rect = rect.into();
             let mut state = self.state.lock().unwrap();
 
-            if rect.size == state.last_configure.size && state.pending_configure.is_none() {
+            // (With an emulated RandR mode a window can become fullscreen without changing its size.)
+            let same_size = match state.configured_size {
+                Some(size) => self.client_geometry(&state, rect).0.size == size,
+                None => rect.size == state.last_configure.size,
+            };
+            if same_size && state.pending_configure.is_none() {
                 // If the passed size is the same as our stored geometry's size, and there's no
                 // in-flight sync request, we send a normal configure without a sync request.  Some
                 // clients, when they get a configure-notify with the same size as their current
@@ -1040,8 +1120,24 @@ impl X11Surface {
     }
 
     /// Returns the last configure set on the underlying X11 window
+    ///
+    /// The X11 window has another size, if it is fullscreen on a monitor with an emulated RandR mode (see
+    /// [`X11Surface::configure`]).
     pub fn last_configure(&self) -> Rectangle<i32, Logical> {
         self.state.lock().unwrap().last_configure
+    }
+
+    /// Returns the geometry the X11 window really has, if Xwayland scales it to the one of its surface, as
+    /// its client picked another RandR mode (see [`X11Surface::configure`])
+    ///
+    /// Xwayland works with it already, but does not move the X11 pointer: that one is on another place of
+    /// the window until the next motion, or even on another window, which then gets the button presses. So
+    /// compositors should send a motion to the surface under a pointer that rests, when this changed, and
+    /// after every [`XwmHandler::configure_notify`](super::XwmHandler::configure_notify) for a window that
+    /// is scaled: until then Xwayland did not scale it for a moment.
+    pub fn scaled_from(&self) -> Option<Rectangle<f64, Logical>> {
+        let scaled = self.state.lock().unwrap().frame_configures.scaled()?;
+        Some(scaled.from.to_f64().to_logical(self.client_scale()))
     }
 
     /// Returns the pending configure, if any
@@ -1619,7 +1715,7 @@ impl X11Surface {
         Ok(())
     }
 
-    pub(super) fn update_property(&self, atom: Atom) -> Result<Option<WmWindowProperty>, ConnectionError> {
+    pub(super) fn update_property(&self, atom: Atom) -> Result<Option<WmWindowProperty>, X11SurfaceError> {
         match atom {
             atom if atom == self.atoms._NET_WM_NAME || atom == AtomEnum::WM_NAME.into() => {
                 self.update_title()?;
@@ -1674,6 +1770,10 @@ impl X11Surface {
             atom if atom == self.atoms._GTK_FRAME_EXTENTS => {
                 self.update_toolkit_frame_extents()?;
                 Ok(Some(WmWindowProperty::FrameExtents))
+            }
+            atom if atom == self.atoms._XWAYLAND_RANDR_EMU_MONITOR_RECTS => {
+                self.update_emulated_modes()?;
+                Ok(None)
             }
 
             _ => Ok(Some(WmWindowProperty::Other(atom))),
@@ -1802,6 +1902,49 @@ impl X11Surface {
     fn update_toolkit_frame_extents(&self) -> Result<(), ConnectionError> {
         let frame_extents = self.fetch_gtk_frame_extents()?.unwrap_or_default();
         self.state.lock().unwrap().frame_extents = frame_extents;
+        Ok(())
+    }
+
+    fn update_emulated_modes(&self) -> Result<(), X11SurfaceError> {
+        let conn = self.conn.upgrade().ok_or(ConnectionError::UnknownError)?;
+        let modes = EmulatedModes::fetch(&conn, self.window, self.atoms._XWAYLAND_RANDR_EMU_MONITOR_RECTS)?;
+        if self.state.lock().unwrap().emulated_modes != modes {
+            self.set_emulated_modes(modes)?;
+        }
+        Ok(())
+    }
+
+    /// Lets the emulated RandR modes follow a change of the monitors.
+    pub(super) fn monitors_changed(&self, monitors: &[Monitor]) -> Result<(), X11SurfaceError> {
+        let mut modes = self.state.lock().unwrap().emulated_modes.clone();
+        if !modes.is_empty() {
+            modes.follow_monitors(monitors);
+            self.set_emulated_modes(modes)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn has_emulated_modes(&self) -> bool {
+        !self.state.lock().unwrap().emulated_modes.is_empty()
+    }
+
+    /// Sets the emulated RandR modes and configures the window again, if it is scaled or changes its size
+    /// with them.
+    fn set_emulated_modes(&self, modes: EmulatedModes) -> Result<(), X11SurfaceError> {
+        let mut state = self.state.lock().unwrap();
+        state.emulated_modes = modes;
+
+        let rect = state.pending_configure.unwrap_or(state.last_configure);
+        let (geometry, scaled) = self.client_geometry(&state, rect);
+        if state.mapped_onto.is_some()
+            && state
+                .configured_size
+                .is_some_and(|size| scaled || size != geometry.size)
+        {
+            let rect = state.buffered_configure.unwrap_or(rect);
+            drop(state);
+            self.configure(rect)?;
+        }
         Ok(())
     }
 
@@ -2341,8 +2484,22 @@ impl<D: SeatHandler + 'static> KeyboardTarget<D> for X11Surface {
 
 impl<D: SeatHandler + PointerConstraintsHandler + 'static> PointerTarget<D> for X11Surface {
     fn enter(&self, seat: &Seat<D>, data: &mut D, event: &MotionEvent) {
-        if let Some(surface) = self.state.lock().unwrap().wl_surface.as_ref() {
+        let state = self.state.lock().unwrap();
+        if let Some(surface) = state.wl_surface.as_ref() {
             PointerTarget::enter(surface, seat, data, event);
+
+            // For a window it scales (see `configure`), Xwayland converts the position of a motion, but not
+            // the one of an enter. Until the next motion the X11 pointer is somewhere else, and a button
+            // press may even go to another window. So send the position as a motion, too. (Xwayland also
+            // scales override-redirect windows, and sets the viewport only with its next commit.)
+            let scaled = state.frame_configures.scaled().is_some()
+                || compositor::with_states(surface, |states| {
+                    let mut viewport = states.cached_state.get::<ViewportCachedState>();
+                    viewport.current().size().is_some()
+                });
+            if scaled {
+                PointerTarget::motion(surface, seat, data, event);
+            }
         }
     }
 

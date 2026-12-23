@@ -238,6 +238,9 @@ allowing DnD operations between X11 and Wayland clients (both directions).
 
 `X11Surface` now parses and exposes the Motif WM hints via `motif_hints()`.
 
+`X11Surface::scaled_from` returns the geometry an X11 window really has, while Xwayland scales it for a client that picked
+another RandR mode. Compositors should send the position of a pointer that rests on the window again when it changes.
+
 `X11Wm` allows you to remove and clear XSETTINGS settings.
 
 xdg_shell and layer_shell now enforce the client acking a configure before committing a buffer, as required by the protocols.
@@ -365,6 +368,10 @@ are emitted with a stale wl_output anymore.
 
 The XWayland WM implementation previously incorrectly prefixed large transfers from X11 windows with
 the four INCR bytes.
+
+The XWayland WM now gives a fullscreen window the size of the RandR mode its client picked for that
+monitor, as Xwayland requires to scale it. Previously such windows, mostly games at a lower resolution,
+got the size of the monitor and were not scaled.
 
 `MultiRenderer::cleanup_texture_cache` now also cleans up the devices other than the render and
 target device. Buffers that cannot be imported on the render node directly are imported on their
