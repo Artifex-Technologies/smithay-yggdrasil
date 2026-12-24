@@ -45,6 +45,7 @@ impl<D: TabletSeatHandler + 'static> TabletToolHandle<D> {
                     bound: true,
                     last_proximity_in: Default::default(),
                     last_down: Default::default(),
+                    entered: Default::default(),
                     known_instances: Default::default(),
                 },
             }),
@@ -141,6 +142,9 @@ pub(crate) struct WpTabletToolHandle {
     pub(crate) bound: bool,
     pub(crate) last_proximity_in: Mutex<Option<Serial>>,
     pub(crate) last_down: Mutex<Option<Serial>>,
+    /// The surface the tool is over, and the instances that were told so. Once destroyed the surface doesn't tell
+    /// its client anymore, but these still have to hear the tool leave.
+    entered: Mutex<Option<(ObjectId, Vec<Weak<ZwpTabletToolV2>>)>>,
     known_instances: Mutex<Vec<Weak<ZwpTabletToolV2>>>,
 }
 
@@ -226,6 +230,11 @@ impl WpTabletToolHandle {
                     {
                         let serial = self.last_proximity_in.lock().unwrap().unwrap();
                         wp_tool.proximity_in(serial.into(), &wp_tablet, &surface);
+                        if let Some((id, tools)) = self.entered.lock().unwrap().as_mut() {
+                            if *id == surface.id() {
+                                tools.push(wp_tool.downgrade());
+                            }
+                        }
 
                         if let Some(serial) = *self.last_down.lock().unwrap() {
                             wp_tool.down(serial.into());
@@ -248,6 +257,7 @@ impl WpTabletToolHandle {
         serial: Serial,
     ) {
         *self.last_proximity_in.lock().unwrap() = Some(serial);
+        let mut entered = Vec::new();
 
         self.for_each_focused_tool(surface, |wp_tool| {
             let seat_id = &wp_tool.data::<TabletToolUserData<D>>().unwrap().seat_id;
@@ -257,7 +267,10 @@ impl WpTabletToolHandle {
             };
 
             wp_tool.proximity_in(serial.0, &wp_tablet, surface);
+            entered.push(wp_tool.downgrade());
         });
+
+        *self.entered.lock().unwrap() = Some((surface.id(), entered));
     }
 
     fn proximity_out(&self, surface: &WlSurface) {
@@ -356,9 +369,24 @@ impl WpTabletToolHandle {
         self.for_each_focused_tool(surface, |wp_tool| {
             wp_tool.frame(time.millis());
         });
+
+        // The frame after proximity_out is the last event for a surface
+        if self.last_proximity_in.lock().unwrap().is_none() {
+            *self.entered.lock().unwrap() = None;
+        }
     }
 
     fn for_each_focused_tool(&self, surface: &WlSurface, mut f: impl FnMut(ZwpTabletToolV2)) {
+        if !surface.is_alive() {
+            let entered = self.entered.lock().unwrap();
+            let entered = entered.iter().filter(|(id, _)| *id == surface.id());
+            entered
+                .flat_map(|(_, tools)| tools)
+                .filter_map(|tool| tool.upgrade().ok())
+                .for_each(f);
+            return;
+        }
+
         let inner = self.known_instances.lock().unwrap();
 
         for tool in &*inner {
@@ -665,4 +693,316 @@ where
         .focus
         .as_ref()
         .is_some_and(|(focus, _)| focus.same_client_as(object_id))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        input::{
+            Seat, SeatHandler, SeatState,
+            tablet::{
+                TabletDescriptor,
+                tool::{ProximityInEvent, ProximityOutEvent},
+            },
+        },
+        utils::{IsAlive, Logical, SERIAL_COUNTER},
+        wayland::{
+            compositor::{CompositorClientState, CompositorState, SurfaceUserData},
+            pointer_constraints::PointerConstraintsHandler,
+            tablet_manager::TabletSeatUserData,
+        },
+    };
+    use std::{
+        io::{Read, Write},
+        os::unix::net::UnixStream,
+    };
+    use wayland_server::{Display, backend::ClientData};
+    use zwp_tablet_tool_v2 as wp;
+
+    #[derive(Default)]
+    struct TestClientData(CompositorClientState);
+
+    impl ClientData for TestClientData {}
+
+    struct TestState {
+        compositor: CompositorState,
+        seat: SeatState<Self>,
+    }
+
+    impl CompositorHandler for TestState {
+        fn compositor_state(&mut self) -> &mut CompositorState {
+            &mut self.compositor
+        }
+        fn client_compositor_state<'a>(&self, client: &'a Client) -> &'a CompositorClientState {
+            &client.get_data::<TestClientData>().unwrap().0
+        }
+        fn commit(&mut self, _: &WlSurface) {}
+    }
+    impl SeatHandler for TestState {
+        type KeyboardFocus = WlSurface;
+        type PointerFocus = WlSurface;
+        type TouchFocus = WlSurface;
+        fn seat_state(&mut self) -> &mut SeatState<Self> {
+            &mut self.seat
+        }
+    }
+    impl TabletSeatHandler for TestState {
+        type ToolFocus = WlSurface;
+    }
+    impl PointerConstraintsHandler for TestState {}
+    crate::delegate_dispatch2!(TestState);
+
+    /// A client that bound the tablet seat, and the other end of its connection
+    struct TestClient {
+        client: Client,
+        peer: UnixStream,
+        surface: WlSurface,
+    }
+
+    struct Test {
+        display: Display<TestState>,
+        state: TestState,
+        seat: Seat<TestState>,
+        tablet: Tablet,
+        tool: TabletToolHandle<TestState>,
+    }
+
+    impl Test {
+        fn new() -> Self {
+            let display = Display::new().unwrap();
+            let dh = display.handle();
+            let mut state = TestState {
+                compositor: CompositorState::new::<TestState>(&dh),
+                seat: SeatState::new(),
+            };
+            let seat = state.seat.new_seat("test");
+            let tablet = TabletDescriptor {
+                name: "tablet".into(),
+                usb_id: None,
+                syspath: None,
+            };
+            let tool = TabletToolDescriptor {
+                tool_type: TabletToolType::Pen,
+                hardware_serial: 1,
+                hardware_id_wacom: 0,
+                capabilities: TabletToolCapabilities::PRESSURE,
+            };
+            let tablet = seat.tablet_seat().add_wp_tablet(&dh, &tablet);
+            let tool = seat.tablet_seat().add_wp_tool(&mut state, &dh, &tool);
+            Self {
+                display,
+                state,
+                seat,
+                tablet,
+                tool,
+            }
+        }
+
+        fn client(&mut self) -> TestClient {
+            let mut dh = self.display.handle();
+            let (server, peer) = UnixStream::pair().unwrap();
+            peer.set_nonblocking(true).unwrap();
+            let client = dh
+                .insert_client(server, Arc::new(TestClientData::default()))
+                .unwrap();
+            let surface = SurfaceUserData::test_surface::<TestState>(&client, &dh);
+            let mut client = TestClient {
+                client,
+                peer,
+                surface,
+            };
+            self.bind(&client);
+            // (what the tool is, which it hears first)
+            self.heard(&mut client);
+            client
+        }
+
+        fn bind(&mut self, client: &TestClient) {
+            let (dh, tablet_seat) = (self.display.handle(), self.seat.tablet_seat());
+            let data = TabletSeatUserData {
+                handle: tablet_seat.downgrade(),
+            };
+            let instance = client
+                .client
+                .create_resource::<ZwpTabletSeatV2, _, TestState>(&dh, 1, data)
+                .unwrap();
+            tablet_seat.add_instance(&mut self.state, &dh, &instance, &client.client);
+        }
+
+        /// The tool presses its tip and a button on the surface of `client`
+        fn enters(&mut self, client: &mut TestClient) {
+            let (serial, time) = (SERIAL_COUNTER.next_serial(), InputTime::now());
+            let focus = Some((client.surface.clone(), Point::default()));
+            let event = ProximityInEvent {
+                location: Point::default(),
+                axis: None,
+                serial,
+                time,
+            };
+            let (tool, state) = (&self.tool, &mut self.state);
+            tool.proximity_in(state, focus, self.tablet.clone(), &event);
+            tool.down(state, &DownEvent { serial, time });
+            let event = ButtonEvent {
+                serial,
+                button: 0x14b,
+                state: ButtonState::Pressed,
+                time,
+            };
+            tool.button(state, &event);
+            tool.frame(state, time);
+            assert_eq!(self.heard(client), ENTERS);
+        }
+
+        fn destroys_its_surface(&mut self, client: &mut TestClient) {
+            // wl_surface.destroy: the object, the size of the message and opcode 0
+            let destroy = [client.surface.id().protocol_id(), 8 << 16];
+            client
+                .peer
+                .write_all(&destroy.map(u32::to_ne_bytes).concat())
+                .unwrap();
+            self.display.dispatch_clients(&mut self.state).unwrap();
+            assert!(!client.surface.alive());
+        }
+
+        fn moves_to(&mut self, surface: Option<&WlSurface>) {
+            let event = MotionEvent {
+                location: Point::<f64, Logical>::default(),
+                serial: SERIAL_COUNTER.next_serial(),
+                time: InputTime::now(),
+            };
+            let focus = surface.map(|s| (s.clone(), Point::default()));
+            self.tool.motion(&mut self.state, focus, &event);
+            self.tool.frame(&mut self.state, event.time);
+        }
+
+        /// Opcodes of the events the tool `client` bound last got since the last call
+        fn heard(&mut self, client: &mut TestClient) -> Vec<u16> {
+            self.display.flush_clients().unwrap();
+            let tool = self.tool.client_tools(&client.client).last().unwrap().id();
+            let mut bytes = Vec::new();
+            // (nothing more to read is an error as well)
+            let _ = client.peer.read_to_end(&mut bytes);
+            let word = |at: usize| u32::from_ne_bytes(bytes[at..at + 4].try_into().unwrap());
+            let (mut at, mut heard) = (0, Vec::new());
+            while at < bytes.len() {
+                let (object, size) = (word(at), word(at + 4) >> 16);
+                if object == tool.protocol_id() {
+                    heard.push(word(at + 4) as u16);
+                }
+                at += size as usize;
+            }
+            heard
+        }
+    }
+
+    /// With its tip and a button down
+    const ENTERS: [u16; 5] = [
+        wp::EVT_PROXIMITY_IN_OPCODE,
+        wp::EVT_MOTION_OPCODE,
+        wp::EVT_DOWN_OPCODE,
+        wp::EVT_BUTTON_OPCODE,
+        wp::EVT_FRAME_OPCODE,
+    ];
+    const LEAVES: [u16; 5] = [
+        wp::EVT_BUTTON_OPCODE,
+        wp::EVT_PRESSURE_OPCODE,
+        wp::EVT_UP_OPCODE,
+        wp::EVT_PROXIMITY_OUT_OPCODE,
+        wp::EVT_FRAME_OPCODE,
+    ];
+
+    #[test]
+    fn client_of_a_destroyed_surface_hears_the_tool_leave() {
+        let mut test = Test::new();
+        let mut client = test.client();
+        test.enters(&mut client);
+        test.destroys_its_surface(&mut client);
+        test.moves_to(None);
+        assert_eq!(test.heard(&mut client), LEAVES);
+
+        // once: the tool isn't its anymore
+        let time = InputTime::now();
+        let event = ProximityOutEvent {
+            serial: SERIAL_COUNTER.next_serial(),
+            time,
+        };
+        test.tool.proximity_out(&mut test.state, &event);
+        test.tool.frame(&mut test.state, time);
+        assert_eq!(test.heard(&mut client), [0; 0]);
+        assert!(test.tool.arc.wp_tablet_tool.entered.lock().unwrap().is_none());
+    }
+
+    #[test]
+    fn instance_bound_under_the_tool_hears_it_leave_a_destroyed_surface() {
+        let mut test = Test::new();
+        let mut client = test.client();
+        test.enters(&mut client);
+        test.bind(&client);
+        let enters = [
+            wp::EVT_PROXIMITY_IN_OPCODE,
+            wp::EVT_DOWN_OPCODE,
+            wp::EVT_FRAME_OPCODE,
+        ];
+        assert!(test.heard(&mut client).ends_with(&enters));
+        test.destroys_its_surface(&mut client);
+        test.moves_to(None);
+        assert_eq!(test.heard(&mut client), LEAVES);
+    }
+
+    #[test]
+    fn tool_moves_on_from_a_destroyed_surface() {
+        let mut test = Test::new();
+        let (mut client, mut next) = (test.client(), test.client());
+        test.enters(&mut client);
+        test.destroys_its_surface(&mut client);
+        let surface = next.surface.clone();
+        test.moves_to(Some(&surface));
+        assert_eq!(test.heard(&mut client), LEAVES);
+        assert_eq!(test.heard(&mut next), ENTERS);
+        test.moves_to(None);
+        assert_eq!(test.heard(&mut client), [0; 0]);
+        assert_eq!(test.heard(&mut next), LEAVES);
+    }
+
+    #[test]
+    fn frame_of_a_destroyed_surface_is_not_for_the_next_client() {
+        let mut test = Test::new();
+        let (mut client, mut next) = (test.client(), test.client());
+        test.enters(&mut client);
+        test.destroys_its_surface(&mut client);
+
+        // out and in again, elsewhere, within one frame
+        let (serial, time) = (SERIAL_COUNTER.next_serial(), InputTime::now());
+        test.tool
+            .proximity_out(&mut test.state, &ProximityOutEvent { serial, time });
+        let focus = Some((next.surface.clone(), Point::default()));
+        let event = ProximityInEvent {
+            location: Point::default(),
+            axis: None,
+            serial,
+            time,
+        };
+        test.tool
+            .proximity_in(&mut test.state, focus, test.tablet.clone(), &event);
+        test.tool.frame(&mut test.state, time);
+        let enters = [
+            wp::EVT_PROXIMITY_IN_OPCODE,
+            wp::EVT_MOTION_OPCODE,
+            wp::EVT_FRAME_OPCODE,
+        ];
+        assert_eq!(test.heard(&mut next), enters);
+    }
+
+    #[test]
+    fn tool_leaves_a_surface_whose_client_is_gone() {
+        let mut test = Test::new();
+        let mut client = test.client();
+        test.enters(&mut client);
+        test.destroys_its_surface(&mut client);
+        drop(client);
+        test.display.dispatch_clients(&mut test.state).unwrap();
+        test.moves_to(None);
+        assert!(test.tool.current_focus().is_none());
+    }
 }

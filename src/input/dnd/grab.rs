@@ -3,6 +3,8 @@ use std::{fmt, sync::Arc};
 #[cfg(feature = "wayland_frontend")]
 use wayland_server::DisplayHandle;
 
+#[cfg(feature = "wayland_frontend")]
+use crate::input::tablet::TabletSeatTrait;
 #[cfg(feature = "xwayland")]
 use crate::{wayland::seat::WaylandFocus, xwayland::XWaylandClientData};
 #[cfg(feature = "xwayland")]
@@ -18,6 +20,14 @@ use crate::{
             GesturePinchEndEvent, GesturePinchUpdateEvent, GestureSwipeBeginEvent, GestureSwipeEndEvent,
             GestureSwipeUpdateEvent, GrabStartData as PointerGrabStartData,
             MotionEvent as PointerMotionEvent, PointerGrab, PointerInnerHandle, RelativeMotionEvent,
+        },
+        tablet::{
+            TabletSeatHandler,
+            tool::{
+                AxisFrame as ToolAxisFrame, ButtonEvent as ToolButtonEvent, DownEvent as ToolDownEvent,
+                GrabStartData as TabletToolGrabStartData, MotionEvent as ToolMotionEvent, ProximityInEvent,
+                ProximityOutEvent, TabletToolGrab, TabletToolInnerHandle, UpEvent as ToolUpEvent,
+            },
         },
         touch::{
             DownEvent, GrabStartData as TouchGrabStartData, MotionEvent as TouchMotionEvent, TouchGrab,
@@ -36,14 +46,41 @@ pub enum GrabType {
     Pointer,
     /// Touch input was validated for the requested grab
     Touch,
+    /// Tablet tool input was validated for the requested grab
+    TabletTool,
+}
+
+#[cfg(feature = "wayland_frontend")]
+impl GrabType {
+    /// The type of the device of this seat, which is grabbed with this serial, if any
+    pub(crate) fn from_serial<D: TabletSeatHandler + 'static>(
+        seat: &Seat<D>,
+        serial: Serial,
+    ) -> Option<Self> {
+        if seat.get_pointer().is_some_and(|pointer| pointer.has_grab(serial)) {
+            Some(Self::Pointer)
+        } else if seat.get_touch().is_some_and(|touch| touch.has_grab(serial)) {
+            Some(Self::Touch)
+        } else if seat
+            .tablet_seat()
+            .get_tools()
+            .values()
+            .any(|tool| tool.has_grab(serial))
+        {
+            Some(Self::TabletTool)
+        } else {
+            None
+        }
+    }
 }
 
 /// Grab during a client-initiated DnD operation.
-pub struct DnDGrab<D: SeatHandler, S: Source, F: DndFocus<D> + 'static> {
+pub struct DnDGrab<D: TabletSeatHandler, S: Source, F: DndFocus<D> + 'static> {
     #[cfg(feature = "wayland_frontend")]
     dh: DisplayHandle,
     pointer_start_data: Option<PointerGrabStartData<D>>,
     touch_start_data: Option<TouchGrabStartData<D>>,
+    tablet_tool_start_data: Option<TabletToolGrabStartData<D>>,
     last_position: Point<f64, Logical>,
     data_source: Arc<S>,
     current_focus: Option<F>,
@@ -54,7 +91,7 @@ pub struct DnDGrab<D: SeatHandler, S: Source, F: DndFocus<D> + 'static> {
 
 impl<D, S, F> fmt::Debug for DnDGrab<D, S, F>
 where
-    D: SeatHandler + 'static,
+    D: TabletSeatHandler + 'static,
     S: Source + fmt::Debug,
     F: DndFocus<D> + fmt::Debug + 'static,
     F::OfferData<S>: fmt::Debug + 'static,
@@ -69,6 +106,7 @@ where
 
         f.field("pointer_start_data", &self.pointer_start_data)
             .field("touch_start_data", &self.touch_start_data)
+            .field("tablet_tool_start_data", &self.tablet_tool_start_data)
             .field("last_position", &self.last_position)
             .field("data_source", &self.data_source)
             .field("current_focus", &self.current_focus)
@@ -78,7 +116,7 @@ where
     }
 }
 
-impl<D: SeatHandler, S: Source> DnDGrab<D, S, D::PointerFocus>
+impl<D: TabletSeatHandler, S: Source> DnDGrab<D, S, D::PointerFocus>
 where
     D::PointerFocus: DndFocus<D>,
 {
@@ -95,6 +133,7 @@ where
             dh: dh.clone(),
             pointer_start_data: Some(start_data),
             touch_start_data: None,
+            tablet_tool_start_data: None,
             last_position,
             data_source: Arc::new(source),
             current_focus: None,
@@ -105,7 +144,7 @@ where
     }
 }
 
-impl<D: SeatHandler, S: Source> DnDGrab<D, S, D::TouchFocus>
+impl<D: TabletSeatHandler, S: Source> DnDGrab<D, S, D::TouchFocus>
 where
     D::TouchFocus: DndFocus<D>,
 {
@@ -122,6 +161,35 @@ where
             dh: dh.clone(),
             pointer_start_data: None,
             touch_start_data: Some(start_data),
+            tablet_tool_start_data: None,
+            last_position,
+            data_source: Arc::new(source),
+            current_focus: None,
+            offer_data: None,
+            seat,
+            should_drop: false,
+        }
+    }
+}
+
+impl<D: TabletSeatHandler, S: Source> DnDGrab<D, S, D::ToolFocus>
+where
+    D::ToolFocus: DndFocus<D>,
+{
+    /// Create a new DnDGrab from an implicit tablet tool grab for a given source
+    pub fn new_tablet_tool(
+        #[cfg(feature = "wayland_frontend")] dh: &DisplayHandle,
+        start_data: TabletToolGrabStartData<D>,
+        source: S,
+        seat: Seat<D>,
+    ) -> Self {
+        let last_position = start_data.location;
+        Self {
+            #[cfg(feature = "wayland_frontend")]
+            dh: dh.clone(),
+            pointer_start_data: None,
+            touch_start_data: None,
+            tablet_tool_start_data: Some(start_data),
             last_position,
             data_source: Arc::new(source),
             current_focus: None,
@@ -133,36 +201,41 @@ where
 }
 
 /// Enum over DndFocus candidates receiving a drop from `DnDGrab`
-pub enum DndTarget<'a, D: SeatHandler> {
+pub enum DndTarget<'a, D: TabletSeatHandler> {
     /// A Pointer-based DnDGrab ended on a `D::PointerFocus`
     Pointer(&'a D::PointerFocus),
     /// A Touch-based DnDGrab ended on a `D::TouchFocus`
     Touch(&'a D::TouchFocus),
+    /// A tablet-tool-based DnDGrab ended on a `D::ToolFocus`
+    TabletTool(&'a D::ToolFocus),
 }
 
-impl<D: SeatHandler> fmt::Debug for DndTarget<'_, D>
+impl<D: TabletSeatHandler> fmt::Debug for DndTarget<'_, D>
 where
     D::PointerFocus: fmt::Debug,
     D::TouchFocus: fmt::Debug,
+    D::ToolFocus: fmt::Debug,
 {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Pointer(p) => f.debug_tuple("DndTarget::Pointer").field(p).finish(),
             Self::Touch(t) => f.debug_tuple("DndTarget::Touch").field(t).finish(),
+            Self::TabletTool(t) => f.debug_tuple("DndTarget::TabletTool").field(t).finish(),
         }
     }
 }
 
-impl<'a, D: SeatHandler> DndTarget<'a, D> {
+impl<'a, D: TabletSeatHandler> DndTarget<'a, D> {
     /// Returns the contained `Pointer`-value, consuming `self``.
     ///
     /// ## Panics
     ///
-    /// Panics if the self value equals `Touch`.
+    /// Panics if the self value equals `Touch` or `TabletTool`.
     pub fn unwrap_pointer(self) -> &'a D::PointerFocus {
         match self {
             DndTarget::Pointer(p) => p,
             DndTarget::Touch(_) => panic!("unwrap_pointer on touch-based dnd grab target"),
+            DndTarget::TabletTool(_) => panic!("unwrap_pointer on tablet-tool-based dnd grab target"),
         }
     }
 
@@ -170,28 +243,47 @@ impl<'a, D: SeatHandler> DndTarget<'a, D> {
     ///
     /// ## Panics
     ///
-    /// Panics if the self value equals `Pointer`.
+    /// Panics if the self value equals `Pointer` or `TabletTool`.
     pub fn unwrap_touch(self) -> &'a D::TouchFocus {
         match self {
             DndTarget::Pointer(_) => panic!("unwrap_pointer on pointer-based dnd grab target"),
             DndTarget::Touch(t) => t,
+            DndTarget::TabletTool(_) => panic!("unwrap_touch on tablet-tool-based dnd grab target"),
+        }
+    }
+
+    /// Returns the contained `TabletTool`-value, consuming `self``.
+    ///
+    /// ## Panics
+    ///
+    /// Panics if the self value equals `Pointer` or `Touch`.
+    pub fn unwrap_tablet_tool(self) -> &'a D::ToolFocus {
+        match self {
+            DndTarget::Pointer(_) => panic!("unwrap_tablet_tool on pointer-based dnd grab target"),
+            DndTarget::Touch(_) => panic!("unwrap_tablet_tool on touch-based dnd grab target"),
+            DndTarget::TabletTool(t) => t,
         }
     }
 }
 
-impl<'a, F, D: SeatHandler<PointerFocus = F, TouchFocus = F>> DndTarget<'a, D> {
+impl<'a, F, D> DndTarget<'a, D>
+where
+    D: SeatHandler<PointerFocus = F, TouchFocus = F> + TabletSeatHandler<ToolFocus = F>,
+{
     /// Returns the contained value consuming `self`.
     pub fn into_inner(self) -> &'a F {
         match self {
             DndTarget::Pointer(p) => p,
             DndTarget::Touch(t) => t,
+            DndTarget::TabletTool(t) => t,
         }
     }
 }
 
 /// Events that are generated during drag'n'drop
-pub trait DndGrabHandler: SeatHandler + Sized {
-    /// The drag'n'drop action was finished by the user releasing the pointer button / touch inputs.
+pub trait DndGrabHandler: TabletSeatHandler {
+    /// The drag'n'drop action was finished by the user releasing the pointer button / touch inputs or
+    /// lifting the tip of the tablet tool.
     ///
     /// At this point, any icon should be removed.
     ///
@@ -210,7 +302,7 @@ pub trait DndGrabHandler: SeatHandler + Sized {
     }
 
     /// The grab was cancelled by removing the grab by some means other than releasing the mouse
-    /// button or touch up.
+    /// button, touch up or the tip of the tablet tool going up.
     fn cancelled(&mut self, seat: Seat<Self>, location: Point<f64, Logical>) {
         let _ = (seat, location);
     }
@@ -569,6 +661,85 @@ where
     }
 }
 
+impl<D, S> TabletToolGrab<D> for DnDGrab<D, S, D::ToolFocus>
+where
+    D: DndGrabHandler,
+    <D as TabletSeatHandler>::ToolFocus: DndFocus<D> + 'static,
+    D: 'static,
+    S: Source,
+{
+    fn start_data(&self) -> &TabletToolGrabStartData<D> {
+        self.tablet_tool_start_data.as_ref().unwrap()
+    }
+
+    fn proximity_in(
+        &mut self,
+        data: &mut D,
+        handle: &mut TabletToolInnerHandle<'_, D>,
+        _focus: Option<(<D as TabletSeatHandler>::ToolFocus, Point<f64, Logical>)>,
+        event: &ProximityInEvent,
+    ) {
+        handle.proximity_in(data, self.tool_focus(), event);
+    }
+
+    fn proximity_out(
+        &mut self,
+        data: &mut D,
+        handle: &mut TabletToolInnerHandle<'_, D>,
+        event: &ProximityOutEvent,
+    ) {
+        // the tool is gone without its tip going up first, nothing was let go over the target
+        handle.proximity_out(data, event);
+        handle.unset_grab(self, data, event.serial, event.time, false);
+    }
+
+    fn motion(
+        &mut self,
+        data: &mut D,
+        handle: &mut TabletToolInnerHandle<'_, D>,
+        focus: Option<(<D as TabletSeatHandler>::ToolFocus, Point<f64, Logical>)>,
+        event: &ToolMotionEvent,
+    ) {
+        handle.motion(data, self.tool_focus(), event);
+
+        self.last_position = event.location;
+
+        self.update_focus(data, focus, event.location, event.serial, event.time);
+    }
+
+    fn down(&mut self, data: &mut D, handle: &mut TabletToolInnerHandle<'_, D>, event: &ToolDownEvent) {
+        handle.down(data, event);
+    }
+
+    fn up(&mut self, data: &mut D, handle: &mut TabletToolInnerHandle<'_, D>, event: &ToolUpEvent) {
+        handle.up(data, event);
+
+        // the user dropped, proceed to the drop
+        self.should_drop = true;
+        handle.unset_grab(self, data, event.serial, event.time, true);
+    }
+
+    fn button(&mut self, data: &mut D, handle: &mut TabletToolInnerHandle<'_, D>, event: &ToolButtonEvent) {
+        handle.button(data, event);
+    }
+
+    fn axis(&mut self, data: &mut D, handle: &mut TabletToolInnerHandle<'_, D>, frame: ToolAxisFrame) {
+        handle.axis(data, frame);
+    }
+
+    fn frame(&mut self, data: &mut D, handle: &mut TabletToolInnerHandle<'_, D>, time: InputTime) {
+        handle.frame(data, time);
+    }
+
+    fn unset(&mut self, data: &mut D) {
+        if self.should_drop {
+            self.drop(data, DndTarget::TabletTool);
+        } else {
+            self.cancel(data);
+        }
+    }
+}
+
 #[cfg(not(feature = "xwayland"))]
 impl<D, S> DnDGrab<D, S, D::PointerFocus>
 where
@@ -593,6 +764,19 @@ where
     S: Source,
 {
     fn touch_focus(&self) -> Option<(<D as SeatHandler>::TouchFocus, Point<f64, Logical>)> {
+        None
+    }
+}
+
+#[cfg(not(feature = "xwayland"))]
+impl<D, S> DnDGrab<D, S, D::ToolFocus>
+where
+    D: DndGrabHandler,
+    <D as TabletSeatHandler>::ToolFocus: DndFocus<D> + 'static,
+    D: 'static,
+    S: Source,
+{
+    fn tool_focus(&self) -> Option<(<D as TabletSeatHandler>::ToolFocus, Point<f64, Logical>)> {
         None
     }
 }
@@ -642,5 +826,491 @@ where
                         .is_some_and(|c| c.get_data::<XWaylandClientData>().is_some())
                 })
             })
+    }
+}
+
+#[cfg(feature = "xwayland")]
+impl<D, S> DnDGrab<D, S, D::ToolFocus>
+where
+    D: DndGrabHandler,
+    <D as TabletSeatHandler>::ToolFocus: DndFocus<D> + 'static,
+    D: 'static,
+    S: Source,
+{
+    fn tool_focus(&self) -> Option<(<D as TabletSeatHandler>::ToolFocus, Point<f64, Logical>)> {
+        // While the grab is active, we don't want any focus except for xwayland
+        self.tablet_tool_start_data
+            .as_ref()?
+            .focus
+            .clone()
+            .filter(|(focus, _)| {
+                focus.wl_surface().is_some_and(|s| {
+                    s.client()
+                        .is_some_and(|c| c.get_data::<XWaylandClientData>().is_some())
+                })
+            })
+    }
+}
+
+#[cfg(all(test, feature = "wayland_frontend"))]
+mod tests {
+    use std::{
+        any::Any,
+        borrow::Cow,
+        os::fd::OwnedFd,
+        sync::{
+            Mutex,
+            atomic::{AtomicBool, Ordering},
+        },
+    };
+
+    use smallvec::smallvec;
+    use wayland_server::{Client, Display, backend::ObjectId, protocol::wl_surface::WlSurface};
+
+    use super::*;
+    use crate::{
+        backend::input::{
+            ButtonState, TabletToolCapabilities, TabletToolDescriptor, TabletToolType, TouchSlot,
+        },
+        input::{
+            SeatState,
+            dnd::{DndAction, SourceMetadata},
+            pointer::Focus,
+            tablet::{
+                Tablet, TabletDescriptor,
+                tool::{TabletToolHandle, TabletToolTarget},
+            },
+        },
+        utils::IsAlive,
+        wayland::{
+            compositor::{CompositorClientState, CompositorHandler, CompositorState},
+            pointer_constraints::PointerConstraintsHandler,
+            seat::WaylandFocus,
+        },
+    };
+
+    struct TestState {
+        seat_state: SeatState<Self>,
+        /// What the surfaces, the source and the compositor heard, in order
+        heard: Vec<String>,
+        source: Arc<Mutex<Vec<&'static str>>>,
+    }
+
+    impl CompositorHandler for TestState {
+        fn compositor_state(&mut self) -> &mut CompositorState {
+            unreachable!()
+        }
+        fn client_compositor_state<'a>(&self, _: &'a Client) -> &'a CompositorClientState {
+            unreachable!()
+        }
+        fn commit(&mut self, _: &WlSurface) {}
+    }
+    impl PointerConstraintsHandler for TestState {}
+    impl SeatHandler for TestState {
+        type KeyboardFocus = WlSurface;
+        type PointerFocus = WlSurface;
+        type TouchFocus = WlSurface;
+        fn seat_state(&mut self) -> &mut SeatState<Self> {
+            &mut self.seat_state
+        }
+    }
+    impl TabletSeatHandler for TestState {
+        type ToolFocus = TestTarget;
+    }
+    impl DndGrabHandler for TestState {
+        fn dropped(
+            &mut self,
+            target: Option<DndTarget<'_, Self>>,
+            validated: bool,
+            _: Seat<Self>,
+            location: Point<f64, Logical>,
+        ) {
+            let target = target.map(|target| target.unwrap_tablet_tool().name);
+            self.heard.push(format!(
+                "dropped {target:?} {validated} {},{}",
+                location.x, location.y
+            ));
+        }
+        fn cancelled(&mut self, _: Seat<Self>, location: Point<f64, Logical>) {
+            self.heard
+                .push(format!("cancelled {},{}", location.x, location.y));
+        }
+    }
+
+    #[derive(Debug, Clone)]
+    struct TestTarget {
+        name: &'static str,
+        alive: Arc<AtomicBool>,
+    }
+
+    impl TestTarget {
+        fn new(name: &'static str) -> Self {
+            Self {
+                name,
+                alive: Arc::new(AtomicBool::new(true)),
+            }
+        }
+
+        fn hears(&self, data: &mut TestState, what: impl fmt::Display) {
+            data.heard.push(format!("{} {what}", self.name));
+        }
+    }
+
+    impl PartialEq for TestTarget {
+        fn eq(&self, other: &Self) -> bool {
+            self.name == other.name
+        }
+    }
+    impl IsAlive for TestTarget {
+        fn alive(&self) -> bool {
+            self.alive.load(Ordering::Relaxed)
+        }
+    }
+    impl WaylandFocus for TestTarget {
+        fn wl_surface(&self) -> Option<Cow<'_, WlSurface>> {
+            None
+        }
+        fn same_client_as(&self, _: &ObjectId) -> bool {
+            false
+        }
+    }
+
+    impl TabletToolTarget<TestState> for TestTarget {
+        fn proximity_in(
+            &self,
+            _: &Seat<TestState>,
+            data: &mut TestState,
+            _: &TabletToolDescriptor,
+            _: &Tablet,
+            _: Serial,
+        ) {
+            self.hears(data, "in");
+        }
+        fn proximity_out(&self, _: &Seat<TestState>, data: &mut TestState, _: &TabletToolDescriptor) {
+            self.hears(data, "out");
+        }
+        fn down(
+            &self,
+            _: &Seat<TestState>,
+            data: &mut TestState,
+            _: &TabletToolDescriptor,
+            _: &ToolDownEvent,
+        ) {
+            self.hears(data, "down");
+        }
+        fn up(&self, _: &Seat<TestState>, data: &mut TestState, _: &TabletToolDescriptor, _: &ToolUpEvent) {
+            self.hears(data, "up");
+        }
+        fn motion(
+            &self,
+            _: &Seat<TestState>,
+            _: &mut TestState,
+            _: &TabletToolDescriptor,
+            _: &ToolMotionEvent,
+        ) {
+        }
+        fn axis(&self, _: &Seat<TestState>, _: &mut TestState, _: &TabletToolDescriptor, _: ToolAxisFrame) {}
+        fn button(
+            &self,
+            _: &Seat<TestState>,
+            _: &mut TestState,
+            _: &TabletToolDescriptor,
+            _: &ToolButtonEvent,
+        ) {
+        }
+        fn frame(&self, _: &Seat<TestState>, _: &mut TestState, _: &TabletToolDescriptor, _: InputTime) {}
+    }
+
+    impl DndFocus<TestState> for TestTarget {
+        type OfferData<S>
+            = TestOffer
+        where
+            S: Source;
+
+        fn enter<S: Source>(
+            &self,
+            data: &mut TestState,
+            _: &DisplayHandle,
+            _: Arc<S>,
+            _: &Seat<TestState>,
+            location: Point<f64, Logical>,
+            _: &Serial,
+        ) -> Option<TestOffer> {
+            self.hears(data, format_args!("drag enters {},{}", location.x, location.y));
+            Some(TestOffer)
+        }
+        fn motion<S: Source>(
+            &self,
+            data: &mut TestState,
+            _: Option<&mut TestOffer>,
+            _: &Seat<TestState>,
+            location: Point<f64, Logical>,
+            _: InputTime,
+        ) {
+            self.hears(data, format_args!("drag moves {},{}", location.x, location.y));
+        }
+        fn leave<S: Source>(&self, data: &mut TestState, _: Option<&mut TestOffer>, _: &Seat<TestState>) {
+            self.hears(data, "drag leaves");
+        }
+        fn drop<S: Source>(&self, data: &mut TestState, _: Option<&mut TestOffer>, _: &Seat<TestState>) {
+            self.hears(data, "drag drops");
+        }
+    }
+
+    /// An offer its target always takes
+    struct TestOffer;
+    impl OfferData for TestOffer {
+        fn disable(&self) {}
+        fn drop(&self) {}
+        fn validated(&self) -> bool {
+            true
+        }
+    }
+
+    struct TestSource(Arc<Mutex<Vec<&'static str>>>);
+    impl IsAlive for TestSource {
+        fn alive(&self) -> bool {
+            true
+        }
+    }
+    impl Source for TestSource {
+        fn is_client_local(&self, _: &dyn Any) -> bool {
+            false
+        }
+        fn metadata(&self) -> Option<SourceMetadata> {
+            Some(SourceMetadata {
+                mime_types: vec!["text/plain".into()],
+                dnd_actions: smallvec![DndAction::Copy],
+            })
+        }
+        fn choose_action(&self, _: DndAction) {}
+        fn send(&self, _: &str, _: OwnedFd) {}
+        fn drop_performed(&self) {
+            self.0.lock().unwrap().push("dropped");
+        }
+        fn cancel(&self) {
+            self.0.lock().unwrap().push("cancelled");
+        }
+        fn finished(&self) {}
+    }
+
+    fn time() -> InputTime {
+        InputTime::from_millis(0)
+    }
+
+    /// A tool near its tablet over the first of two surfaces beside each other, each 100 wide
+    struct Test {
+        state: TestState,
+        seat: Seat<TestState>,
+        tool: TabletToolHandle<TestState>,
+        first: TestTarget,
+        second: TestTarget,
+        dh: DisplayHandle,
+        _display: Display<TestState>,
+    }
+
+    impl Test {
+        fn new() -> Self {
+            let display = Display::<TestState>::new().unwrap();
+            let mut state = TestState {
+                seat_state: SeatState::new(),
+                heard: Vec::new(),
+                source: Arc::default(),
+            };
+            let seat = state.seat_state.new_seat("test");
+            let tablet = seat.tablet_seat().add_tablet(&TabletDescriptor {
+                name: "tablet".into(),
+                usb_id: None,
+                syspath: None,
+            });
+            let tool = seat.tablet_seat().add_tool(&TabletToolDescriptor {
+                tool_type: TabletToolType::Pen,
+                hardware_serial: 1,
+                hardware_id_wacom: 1,
+                capabilities: TabletToolCapabilities::empty(),
+            });
+            let mut test = Self {
+                state,
+                seat,
+                tool,
+                first: TestTarget::new("first"),
+                second: TestTarget::new("second"),
+                dh: display.handle(),
+                _display: display,
+            };
+            let focus = test.under(10.);
+            test.tool.proximity_in(
+                &mut test.state,
+                focus,
+                tablet,
+                &ProximityInEvent {
+                    location: (10., 5.).into(),
+                    axis: None,
+                    serial: SERIAL_COUNTER.next_serial(),
+                    time: time(),
+                },
+            );
+            test
+        }
+
+        fn under(&self, x: f64) -> Option<(TestTarget, Point<f64, Logical>)> {
+            match x {
+                0.0..100.0 => Some((self.first.clone(), (0., 0.).into())),
+                100.0..200.0 => Some((self.second.clone(), (100., 0.).into())),
+                _ => None,
+            }
+        }
+
+        fn down(&mut self) -> Serial {
+            let serial = SERIAL_COUNTER.next_serial();
+            self.tool
+                .down(&mut self.state, &ToolDownEvent { serial, time: time() });
+            serial
+        }
+
+        fn motion(&mut self, x: f64) {
+            let focus = self.under(x);
+            self.tool.motion(
+                &mut self.state,
+                focus,
+                &ToolMotionEvent {
+                    location: (x, 5.).into(),
+                    serial: SERIAL_COUNTER.next_serial(),
+                    time: time(),
+                },
+            );
+        }
+
+        fn up(&mut self) {
+            let serial = SERIAL_COUNTER.next_serial();
+            self.tool
+                .up(&mut self.state, &ToolUpEvent { serial, time: time() });
+        }
+
+        /// The tip down on the first surface, whose client answers it with a drag
+        fn drag(&mut self) {
+            let serial = self.down();
+            let start_data = self.tool.grab_start_data().unwrap();
+            let source = TestSource(self.state.source.clone());
+            let grab = DnDGrab::new_tablet_tool(&self.dh, start_data, source, self.seat.clone());
+            self.tool
+                .set_grab(&mut self.state, grab, time(), serial, Focus::Keep);
+            self.motion(20.);
+            self.state.heard.clear();
+        }
+
+        /// What was heard since the last call, and what the source was told
+        #[track_caller]
+        fn assert_heard(&mut self, heard: &[&str], source: &[&str]) {
+            assert_eq!(std::mem::take(&mut self.state.heard), heard);
+            assert_eq!(*self.state.source.lock().unwrap(), source);
+        }
+    }
+
+    #[test]
+    fn a_grab_is_found_by_its_serial_on_the_device_that_has_it() {
+        let mut test = Test::new();
+        let pointer = test.seat.add_pointer();
+        let touch = test.seat.add_touch();
+        let [button, finger] = [(); 2].map(|()| SERIAL_COUNTER.next_serial());
+        pointer.button(
+            &mut test.state,
+            &ButtonEvent {
+                serial: button,
+                time: time(),
+                button: 0x110,
+                state: ButtonState::Pressed,
+            },
+        );
+        touch.down(
+            &mut test.state,
+            None,
+            &DownEvent {
+                slot: TouchSlot::from(None),
+                location: (0., 0.).into(),
+                serial: finger,
+                time: time(),
+            },
+        );
+        let tip = test.down();
+
+        let of = |serial| GrabType::from_serial(&test.seat, serial);
+        assert_eq!(of(button), Some(GrabType::Pointer));
+        assert_eq!(of(finger), Some(GrabType::Touch));
+        assert_eq!(of(tip), Some(GrabType::TabletTool));
+        assert_eq!(of(SERIAL_COUNTER.next_serial()), None);
+
+        test.up();
+        assert_eq!(GrabType::from_serial(&test.seat, tip), None);
+    }
+
+    #[test]
+    fn a_tools_drag_drops_where_the_tip_lifts() {
+        let mut test = Test::new();
+        test.drag();
+        test.motion(30.);
+        test.assert_heard(&["first drag moves 30,5"], &[]);
+        test.motion(110.);
+        test.motion(120.);
+        test.assert_heard(
+            &[
+                "first drag leaves",
+                "second drag enters 10,5",
+                "second drag moves 20,5",
+            ],
+            &[],
+        );
+        test.up();
+        // the tool itself comes back to the surface under it once the drag is over
+        test.assert_heard(
+            &[
+                "second drag drops",
+                "dropped Some(\"second\") true 120,5",
+                "second drag leaves",
+                "second in",
+            ],
+            &["dropped"],
+        );
+        assert!(!test.tool.is_grabbed());
+    }
+
+    #[test]
+    fn a_tools_drag_let_go_over_nothing_is_cancelled_for_its_source() {
+        let mut test = Test::new();
+        test.drag();
+        test.motion(250.);
+        test.up();
+        test.assert_heard(&["first drag leaves", "dropped None false 250,5"], &["cancelled"]);
+    }
+
+    #[test]
+    fn a_tools_drag_ends_without_a_drop_when_the_tool_leaves() {
+        let mut test = Test::new();
+        test.drag();
+        test.motion(110.);
+        test.assert_heard(&["first drag leaves", "second drag enters 10,5"], &[]);
+        test.tool.proximity_out(
+            &mut test.state,
+            &ProximityOutEvent {
+                serial: SERIAL_COUNTER.next_serial(),
+                time: time(),
+            },
+        );
+        test.assert_heard(&["cancelled 110,5", "second drag leaves"], &["cancelled"]);
+        assert!(!test.tool.is_grabbed());
+    }
+
+    #[test]
+    fn a_tools_drag_ends_when_the_surface_it_came_from_is_gone() {
+        let mut test = Test::new();
+        test.drag();
+        test.first.alive.store(false, Ordering::Relaxed);
+        test.motion(110.);
+        // (its tip is still down as it comes to the other surface)
+        test.assert_heard(
+            &["cancelled 20,5", "first drag leaves", "second in", "second down"],
+            &["cancelled"],
+        );
+        assert!(!test.tool.is_grabbed());
     }
 }

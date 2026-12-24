@@ -43,7 +43,7 @@
 //! # }
 //! # use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 //! # use smithay::wayland::pointer_constraints::PointerConstraintsHandler;
-//! # use smithay::input::{Seat, SeatState, SeatHandler, pointer::CursorImageStatus, dnd::DndGrabHandler};
+//! # use smithay::input::{Seat, SeatState, SeatHandler, pointer::CursorImageStatus, dnd::DndGrabHandler, tablet::TabletSeatHandler};
 //! # use smithay::backend::input::KeyState;
 //! # use smithay::input::{
 //! #   pointer::{PointerTarget, AxisFrame, MotionEvent, ButtonEvent, RelativeMotionEvent,
@@ -69,6 +69,9 @@
 //! #     fn seat_state(&mut self) -> &mut SeatState<Self> { unreachable!() }
 //! #     fn focus_changed(&mut self, seat: &Seat<Self>, focused: Option<&Target>) {}
 //! #     fn cursor_image(&mut self, seat: &Seat<Self>, image: CursorImageStatus) {}
+//! # }
+//! # impl TabletSeatHandler for State {
+//! #     type ToolFocus = Target;
 //! # }
 //! # impl PointerConstraintsHandler for State {}
 //! # impl DndGrabHandler for State {}
@@ -137,6 +140,7 @@ use crate::{
     input::{
         SeatHandler,
         dnd::{DndFocus, DndGrabHandler},
+        tablet::TabletSeatHandler,
     },
     output::Output,
     utils::{Client, Logical, Point, Rectangle, Size, x11rb::X11Source},
@@ -833,6 +837,7 @@ impl X11Wm {
         D: DndGrabHandler,
         <D as SeatHandler>::PointerFocus: DndFocus<D>,
         <D as SeatHandler>::TouchFocus: DndFocus<D>,
+        <D as TabletSeatHandler>::ToolFocus: DndFocus<D>,
         D: 'static,
     {
         let id = XwmId(xwm_id::next());
@@ -1616,6 +1621,7 @@ where
     D: DndGrabHandler,
     <D as SeatHandler>::PointerFocus: DndFocus<D>,
     <D as SeatHandler>::TouchFocus: DndFocus<D>,
+    <D as TabletSeatHandler>::ToolFocus: DndFocus<D>,
     D: 'static,
 {
     let xwm = state.xwm_state(xwm_id);

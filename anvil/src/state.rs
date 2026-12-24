@@ -10,7 +10,7 @@ use tracing::{info, warn};
 
 use smithay::{
     backend::{
-        input::TabletToolDescriptor,
+        input::{InputTime, TabletToolDescriptor},
         renderer::element::{
             RenderElementStates, default_primary_scanout_output_compare, utils::select_dmabuf_feedback,
         },
@@ -31,7 +31,7 @@ use smithay::{
         keyboard::repeat::KeyRepeat,
         keyboard::{Keysym, LedState, XkbConfig},
         pointer::{CursorImageStatus, Focus, PointerHandle},
-        tablet::TabletSeatHandler,
+        tablet::{TabletSeatHandler, TabletSeatTrait},
     },
     output::Output,
     reexports::{
@@ -235,6 +235,18 @@ impl<BackendData: Backend> WaylandDndGrabHandler for AnvilState<BackendData> {
                     self,
                     DnDGrab::new_touch(&self.display_handle, start_data, source, seat),
                     serial,
+                );
+            }
+            GrabType::TabletTool => {
+                let tools = seat.tablet_seat().get_tools();
+                let tool = tools.values().find(|tool| tool.has_grab(serial)).unwrap();
+                let start_data = tool.grab_start_data().unwrap();
+                tool.set_grab(
+                    self,
+                    DnDGrab::new_tablet_tool(&self.display_handle, start_data, source, seat),
+                    InputTime::now(),
+                    serial,
+                    Focus::Keep,
                 );
             }
         }
