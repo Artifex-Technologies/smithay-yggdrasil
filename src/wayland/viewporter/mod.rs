@@ -210,6 +210,13 @@ where
                             .take();
                         *states.cached_state.get::<ViewportCachedState>().pending() =
                             ViewportCachedState::default();
+                        #[cfg(feature = "xwayland")]
+                        {
+                            let destroyed = states
+                                .data_map
+                                .get_or_insert_threadsafe(ViewportDestroyed::default);
+                            *destroyed.0.lock().unwrap() = Some(std::time::Instant::now());
+                        }
                     });
                 }
             }
@@ -299,6 +306,11 @@ pub struct ViewportState {
 }
 
 pub(crate) struct ViewportMarker(Weak<wp_viewport::WpViewport>);
+
+/// When the last viewport of a surface was destroyed
+#[cfg(feature = "xwayland")]
+#[derive(Default)]
+pub(crate) struct ViewportDestroyed(pub(crate) Mutex<Option<std::time::Instant>>);
 
 fn viewport_pre_commit_hook<D: 'static>(
     _state: &mut D,
