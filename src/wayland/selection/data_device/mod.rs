@@ -30,7 +30,7 @@
 //! # use smithay::wayland::compositor::{CompositorHandler, CompositorState, CompositorClientState};
 //! use smithay::wayland::selection::SelectionHandler;
 //! use smithay::wayland::selection::data_device::{WaylandDndGrabHandler, DataDeviceState, DataDeviceHandler};
-//! # use smithay::input::{Seat, SeatState, SeatHandler, pointer::CursorImageStatus};
+//! # use smithay::input::{Seat, SeatState, SeatHandler, pointer::CursorImageStatus, tablet::TabletSeatHandler};
 //! # use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 //! # use smithay::wayland::pointer_constraints::PointerConstraintsHandler;
 //!
@@ -57,6 +57,9 @@
 //! #     fn seat_state(&mut self) -> &mut SeatState<Self> { unimplemented!() }
 //! #     fn focus_changed(&mut self, seat: &Seat<Self>, focused: Option<&WlSurface>) { unimplemented!() }
 //! #     fn cursor_image(&mut self, seat: &Seat<Self>, image: CursorImageStatus) { unimplemented!() }
+//! # }
+//! # impl TabletSeatHandler for State {
+//! #     type ToolFocus = WlSurface;
 //! # }
 //! # impl PointerConstraintsHandler for State {}
 //! impl WaylandDndGrabHandler for State {
@@ -139,7 +142,7 @@ pub trait WaylandDndGrabHandler: SeatHandler + Sized {
     ///   during the drag'n'drop.
     /// * `seat` - The seat on which the DnD operation was started
     /// * `serial` - Serial passed and validated for the grab
-    /// * `type_` - If the grab was validated for pointer or touch input
+    /// * `type_` - If the grab was validated for pointer, touch or tablet tool input
     fn dnd_requested<S: Source>(
         &mut self,
         source: S,

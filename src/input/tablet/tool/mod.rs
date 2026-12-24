@@ -411,6 +411,17 @@ impl<D: TabletSeatHandler + 'static> TabletToolHandle<D> {
         });
     }
 
+    /// Retrieve the current focus of this tablet tool
+    pub fn current_focus(&self) -> Option<<D as TabletSeatHandler>::ToolFocus> {
+        self.arc
+            .inner
+            .lock()
+            .unwrap()
+            .focus
+            .clone()
+            .map(|(focus, _)| focus)
+    }
+
     /// Access the current location of this tablet tool in the global space
     ///
     /// This function will return None if the tool isn't above any tablet.
