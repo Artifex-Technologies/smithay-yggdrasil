@@ -240,6 +240,9 @@ allowing DnD operations between X11 and Wayland clients (both directions).
 
 `X11Surface::scaled_from` returns the geometry an X11 window really has, while Xwayland scales it for a client that picked
 another RandR mode. Compositors should send the position of a pointer that rests on the window again when it changes.
+`X11Surface::is_scaling_pending` tells that Xwayland does not work with a change of that yet. Until it does, for a few milliseconds,
+compositors should hold back button presses, scrolling and new touches on the window, and what follows them, as they could be taken
+for another place of the window or for one of a window behind it.
 
 `X11Wm` allows you to remove and clear XSETTINGS settings.
 

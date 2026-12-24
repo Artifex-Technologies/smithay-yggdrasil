@@ -6,13 +6,18 @@
 //! `_XWAYLAND_RANDR_EMU_MONITOR_RECTS` of the client's windows, and it is up to the window manager to give
 //! a fullscreen window the size of the mode.
 
-use std::collections::VecDeque;
+use std::{
+    collections::VecDeque,
+    sync::{Arc, Mutex},
+};
 
 use x11rb::{
+    connection::{Connection as _, SequenceNumber},
+    cookie::Cookie,
     errors::ConnectionError,
     protocol::{
         randr::{ConnectionExt as _, Crtc, Rotation},
-        xproto::{Atom, AtomEnum, ConnectionExt as _, Window},
+        xproto::{Atom, AtomEnum, ConnectionExt as _, GetPropertyReply, Window},
     },
     rust_connection::RustConnection,
 };
@@ -24,6 +29,10 @@ const MAX_EMULATED_MODES: u32 = 16;
 
 /// Largest width and height of an X11 window
 const MAX_WINDOW_SIZE: u32 = i16::MAX as u32;
+
+/// Most pixels of an X11 window. Xwayland keeps them in a buffer of up to `i32::MAX` bytes, four for a pixel,
+/// and fails to configure a larger window.
+const MAX_WINDOW_PIXELS: u32 = i32::MAX as u32 / 4;
 
 /// The modes Xwayland emulates for a client
 #[derive(Debug, Default, Clone, PartialEq)]
@@ -46,23 +55,33 @@ pub(super) struct Monitor {
 }
 
 impl EmulatedModes {
-    /// Fetches the modes listed in `property` of a `window` of the client.
-    pub(super) fn fetch(
+    /// Requests the modes listed in `property` of a `window` of the client, for [`EmulatedModes::reply`].
+    pub(super) fn request(
         conn: &RustConnection,
         window: Window,
         property: Atom,
+    ) -> Result<SequenceNumber, ConnectionError> {
+        let cookie = conn.get_property(
+            false,
+            window,
+            property,
+            AtomEnum::CARDINAL,
+            0,
+            4 * MAX_EMULATED_MODES,
+        )?;
+        let sequence = cookie.sequence_number();
+        // Dropping the cookie would discard the reply
+        std::mem::forget(cookie);
+        Ok(sequence)
+    }
+
+    /// Returns the modes of the reply to a request, and waits for it, if it did not arrive yet.
+    pub(super) fn reply(
+        conn: &RustConnection,
+        request: SequenceNumber,
+        monitors: &Monitors,
     ) -> Result<EmulatedModes, ConnectionError> {
-        let reply = match conn
-            .get_property(
-                false,
-                window,
-                property,
-                AtomEnum::CARDINAL,
-                0,
-                4 * MAX_EMULATED_MODES,
-            )?
-            .reply_unchecked()
-        {
+        let reply = match Cookie::<_, GetPropertyReply>::new(conn, request).reply_unchecked() {
             Ok(reply) => reply,
             Err(ConnectionError::ParseError(_)) => None,
             Err(err) => return Err(err),
@@ -75,7 +94,7 @@ impl EmulatedModes {
         if values.is_empty() {
             return Ok(EmulatedModes::default());
         }
-        Ok(EmulatedModes::parse(&values, &fetch_monitors(conn, window)?))
+        Ok(EmulatedModes::parse(&values, &monitors.get(conn)?))
     }
 
     /// Parses position and size of every monitor with an emulated mode, in X11 pixels.
@@ -89,7 +108,9 @@ impl EmulatedModes {
         let valid_size = 1..=MAX_WINDOW_SIZE;
         let modes = rects
             .iter()
-            .filter(|[_, _, w, h]| valid_size.contains(w) && valid_size.contains(h))
+            .filter(|[_, _, w, h]| {
+                valid_size.contains(w) && valid_size.contains(h) && w * h <= MAX_WINDOW_PIXELS
+            })
             .filter_map(|&[x, y, w, h]| {
                 let loc = Point::from((x as i32, y as i32));
                 Some(EmulatedMode {
@@ -132,10 +153,29 @@ impl EmulatedModes {
     }
 }
 
-/// Fetches the monitors of the X11 screen of `window`.
-pub(super) fn fetch_monitors(conn: &RustConnection, window: Window) -> Result<Vec<Monitor>, ConnectionError> {
+/// The monitors of the X11 screen, kept until they change
+#[derive(Debug, Default, Clone)]
+pub(super) struct Monitors(Arc<Mutex<Option<Vec<Monitor>>>>);
+
+impl Monitors {
+    pub(super) fn get(&self, conn: &RustConnection) -> Result<Vec<Monitor>, ConnectionError> {
+        let mut monitors = self.0.lock().unwrap();
+        if monitors.is_none() {
+            *monitors = Some(fetch_monitors(conn)?);
+        }
+        Ok(monitors.clone().unwrap_or_default())
+    }
+
+    /// They changed, so the next [`Monitors::get`] fetches them again.
+    pub(super) fn changed(&self) {
+        *self.0.lock().unwrap() = None;
+    }
+}
+
+fn fetch_monitors(conn: &RustConnection) -> Result<Vec<Monitor>, ConnectionError> {
+    // Xwayland has one X11 screen
     let Some(resources) = conn
-        .randr_get_screen_resources_current(window)?
+        .randr_get_screen_resources_current(conn.setup().roots[0].root)?
         .reply_unchecked()?
     else {
         return Ok(Vec::new());
@@ -190,6 +230,11 @@ impl FrameConfigures {
             Some((_, last)) => *last != FrameConfigure::Unscaled,
             None => self.scaled.is_some(),
         }
+    }
+
+    /// Returns whether the server did not confirm a request yet.
+    pub(super) fn is_pending(&self) -> bool {
+        !self.sent.is_empty()
     }
 
     /// Remembers a request to configure the frame.
@@ -270,6 +315,12 @@ mod tests {
             assert_eq!(parse(&[0, 0, size, 720]), []);
             assert_eq!(parse(&[0, 0, 1280, size]), []);
         }
+        for [w, h] in [[32767, 32767], [32767, 16385], [23171, 23170]] {
+            assert_eq!(parse(&[0, 0, w, h]), []);
+        }
+        for (w, h) in [(32767, 16384), (23170, 23170), (32767, 1)] {
+            assert_eq!(parse(&[0, 0, w as u32, h as u32]), [mode(monitor(1, 0, 0), w, h)]);
+        }
         // not the corner of a monitor
         assert_eq!(parse(&[10, 0, 1280, 720]), []);
     }
@@ -325,7 +376,7 @@ mod tests {
             let at = |n: u64| (start + n) as u16;
 
             // not scaled yet
-            assert!(!frame.is_scaled());
+            assert!(!frame.is_scaled() && !frame.is_pending());
             assert_eq!(frame.notified(at(0), window), Some(window));
 
             // two in a row, before the first event arrived
@@ -341,18 +392,22 @@ mod tests {
             assert_eq!(frame.notified(at(11), geometry(0, 0, 640, 400)), Some(screen));
             assert_eq!(frame.scaled(), Some(scaled(640, 400)));
             assert_eq!(frame.notified(at(20), geometry(1, 0, 640, 400)), None);
+            assert!(frame.is_pending());
             assert_eq!(frame.notified(at(21), geometry(0, 0, 800, 600)), Some(screen));
+            assert!(!frame.is_pending());
             assert_eq!(frame.scaled(), Some(scaled(800, 600)));
             // raised
             assert_eq!(frame.notified(at(25), geometry(0, 0, 800, 600)), Some(screen));
             assert!(frame.is_scaled());
 
-            frame.sent(start + 30, FrameConfigure::Unscaled);
+            frame.sent(start + 30, FrameConfigure::Aside);
+            frame.sent(start + 31, FrameConfigure::Unscaled);
             assert!(!frame.is_scaled());
             assert_eq!(frame.notified(at(29), geometry(0, 0, 800, 600)), Some(screen));
-            assert_eq!(frame.notified(at(30), window), Some(window));
+            assert_eq!(frame.notified(at(30), geometry(201, 0, 800, 600)), None);
+            assert_eq!(frame.notified(at(31), window), Some(window));
             assert_eq!(frame.scaled(), None);
-            assert!(!frame.is_scaled());
+            assert!(!frame.is_scaled() && !frame.is_pending());
         }
     }
 }

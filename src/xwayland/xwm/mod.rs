@@ -151,7 +151,7 @@ use rustix::fs::OFlags;
 use std::{
     cell::RefCell,
     cmp::Reverse,
-    collections::{BinaryHeap, HashMap},
+    collections::{BinaryHeap, HashMap, VecDeque},
     ops::Deref,
     os::unix::{
         io::{AsFd, OwnedFd},
@@ -167,7 +167,7 @@ use wayland_server::{DisplayHandle, Resource};
 
 pub use x11rb::protocol::xproto::Window as X11Window;
 use x11rb::{
-    connection::Connection as _,
+    connection::{Connection as _, SequenceNumber},
     errors::{ReplyError, ReplyOrIdError},
     properties::{WmHints, WmHintsState},
     protocol::{
@@ -181,8 +181,8 @@ use x11rb::{
             AtomEnum, CONFIGURE_NOTIFY_EVENT, ChangeWindowAttributesAux, Colormap, ColormapAlloc,
             ConfigWindow, ConfigureNotifyEvent, ConfigureWindowAux, ConnectionExt, CreateGCAux,
             CreateWindowAux, CursorWrapper, EventMask, FontWrapper, GcontextWrapper, ImageFormat, InputFocus,
-            NotifyDetail, NotifyMode, PixmapWrapper, PropMode, Property, QueryExtensionReply, Screen,
-            StackMode, Visualid, WindowClass,
+            NotifyDetail, NotifyMode, PROPERTY_NOTIFY_EVENT, PixmapWrapper, PropMode, Property,
+            PropertyNotifyEvent, QueryExtensionReply, Screen, StackMode, Visualid, WindowClass,
         },
     },
     rust_connection::{ConnectionError, DefaultStream, RustConnection},
@@ -199,6 +199,7 @@ mod selection;
 mod surface;
 use self::dnd::XWmDnd;
 pub use self::dnd::XwmOfferData;
+use self::emulation::{EmulatedModes, Monitors};
 use self::selection::*;
 pub use self::surface::*;
 
@@ -616,6 +617,9 @@ pub struct X11Wm {
 
     pub(crate) unpaired_surfaces: HashMap<u64, X11Window>,
     sequences_to_ignore: BinaryHeap<Reverse<u16>>,
+    monitors: Monitors,
+    // oldest -> newest
+    emulated_modes_requests: VecDeque<(SequenceNumber, X11Surface)>,
     colormaps: RefCell<HashMap<Visualid, Colormap>>,
 
     // selections
@@ -1060,6 +1064,8 @@ impl X11Wm {
             dnd,
             unpaired_surfaces: Default::default(),
             sequences_to_ignore: Default::default(),
+            monitors: Default::default(),
+            emulated_modes_requests: Default::default(),
             colormaps: Default::default(),
             windows: Vec::new(),
             client_list: Vec::new(),
@@ -1544,6 +1550,56 @@ impl X11Wm {
             Ok(colormap)
         }
     }
+
+    /// Requests the emulated RandR modes of a window, as its property with them changed.
+    ///
+    /// The client may change it as often as it likes. So this does not wait for the reply, and there is only
+    /// one request for a window at a time. If its reply did not arrive before the event for another change,
+    /// then the server did not get to the request before that change, and the reply will have it.
+    fn request_emulated_modes(&mut self, surface: &X11Surface) -> Result<(), ConnectionError> {
+        let mut state = surface.state.lock().unwrap();
+        if state.emulated_modes_request.is_some() {
+            return Ok(());
+        }
+
+        let property = self.atoms._XWAYLAND_RANDR_EMU_MONITOR_RECTS;
+        let request = EmulatedModes::request(&self.conn, surface.window_id(), property)?;
+        state.emulated_modes_request = Some(request);
+        self.emulated_modes_requests.push_back((request, surface.clone()));
+        // Any event after the reply tells that it arrived, so have one sent
+        let event = PropertyNotifyEvent {
+            response_type: PROPERTY_NOTIFY_EVENT,
+            sequence: 0,
+            window: *self.wm_window,
+            atom: property,
+            time: x11rb::CURRENT_TIME,
+            state: Property::NEW_VALUE,
+        };
+        self.conn
+            .send_event(false, *self.wm_window, EventMask::NO_EVENT, event)?;
+        self.conn.flush()
+    }
+
+    /// Takes the emulated RandR modes, whose reply arrived before an event with this sequence number.
+    fn receive_emulated_modes(&mut self, seqno: u16) -> Result<(), X11SurfaceError> {
+        while let Some((request, surface)) = self.emulated_modes_requests.pop_front() {
+            // Sequence numbers wrap around, see `handle_event`
+            if seqno.wrapping_sub(request as u16) > u16::MAX / 2 {
+                self.emulated_modes_requests.push_front((request, surface));
+                break;
+            }
+            let modes = EmulatedModes::reply(&self.conn, request, &self.monitors)?;
+            // Unless they were fetched since (see `X11Surface::send_configure`)
+            let mut state = surface.state.lock().unwrap();
+            let request = state.emulated_modes_request.take_if(|last| *last == request);
+            let alive = state.alive;
+            drop(state);
+            if alive && request.is_some() {
+                surface.update_emulated_modes(modes)?;
+            }
+        }
+        Ok(())
+    }
 }
 
 fn handle_event<D>(
@@ -1563,6 +1619,9 @@ where
     D: 'static,
 {
     let xwm = state.xwm_state(xwm_id);
+    if let Some(seqno) = event.wire_sequence_number() {
+        xwm.receive_emulated_modes(seqno)?;
+    }
     let _guard = xwm.span.enter();
     let conn = xwm.conn.clone();
 
@@ -2511,7 +2570,10 @@ where
             }
 
             if let Some(surface) = xwm.windows.iter().find(|x| x.window_id() == n.window).cloned() {
-                if let Some(property) = surface.update_property(n.atom)? {
+                if n.atom == xwm.atoms._XWAYLAND_RANDR_EMU_MONITOR_RECTS {
+                    drop(_guard);
+                    xwm.request_emulated_modes(&surface)?;
+                } else if let Some(property) = surface.update_property(n.atom)? {
                     drop(_guard);
                     state.property_notify(xwm_id, surface, property);
                 }
@@ -2924,8 +2986,9 @@ where
 
             xwm.dnd.update_screen(&xwm.screen)?;
 
+            xwm.monitors.changed();
             if xwm.windows.iter().any(|surface| surface.has_emulated_modes()) {
-                let monitors = emulation::fetch_monitors(&conn, xwm.screen.root)?;
+                let monitors = xwm.monitors.get(&conn)?;
                 for surface in xwm.windows.iter() {
                     surface.monitors_changed(&monitors)?;
                 }
