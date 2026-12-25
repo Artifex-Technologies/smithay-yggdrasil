@@ -40,6 +40,7 @@ use crate::{
         Seat, SeatHandler,
         dnd::{DnDGrab, DndAction, DndFocus, DndGrabHandler, OfferData, Source, SourceMetadata},
         pointer::Focus,
+        tablet::{TabletSeatHandler, TabletSeatTrait, tool::GrabTrigger},
     },
     utils::{IsAlive, Logical, Point, Serial},
     wayland::seat::WaylandFocus,
@@ -272,6 +273,7 @@ impl XWmDnd {
         D: XwmHandler + SeatHandler + DndGrabHandler + 'static,
         <D as SeatHandler>::PointerFocus: DndFocus<D>,
         <D as SeatHandler>::TouchFocus: DndFocus<D>,
+        <D as TabletSeatHandler>::ToolFocus: DndFocus<D>,
     {
         let xwm = data.xwm_state(id);
 
@@ -345,9 +347,38 @@ impl XWmDnd {
             })
             .max_by(|(_, s1, _), (_, s2, _)| s1.partial_cmp(s2).unwrap_or(cmp::Ordering::Equal));
 
-        if ptr_grab.is_none() && touch_grab.is_none() {
+        let tool_grab = data
+            .seat_state()
+            .seats
+            .iter()
+            .flat_map(|seat| {
+                seat.tablet_seat()
+                    .get_tools()
+                    .into_values()
+                    .filter_map(|tool| {
+                        tool.with_grab(|serial, grab| (serial, grab.start_data().clone()))
+                            .map(|(serial, start_data)| ((seat.clone(), tool), serial, start_data))
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .filter(|(_, _, start_data)| {
+                matches!(start_data.trigger, GrabTrigger::Tip)
+                    && started_on_xwayland(start_data.focus.as_ref(), id)
+            })
+            .max_by(|(_, s1, _), (_, s2, _)| s1.partial_cmp(s2).unwrap_or(cmp::Ordering::Equal));
+
+        // the latest of them is the one the client answered
+        let latest = [
+            ptr_grab.as_ref().map(|(_, serial, _)| *serial),
+            touch_grab.as_ref().map(|(_, serial, _)| *serial),
+            tool_grab.as_ref().map(|(_, serial, _)| *serial),
+        ]
+        .into_iter()
+        .flatten()
+        .max_by(|s1, s2| s1.partial_cmp(s2).unwrap_or(cmp::Ordering::Equal));
+        let Some(latest) = latest else {
             return Ok(());
-        }
+        };
 
         // create our drop proxy
         let xwm = data.xwm_state(id);
@@ -419,25 +450,25 @@ impl XWmDnd {
         xwm.dnd.xdnd_active.store(true, Ordering::Release);
 
         // create the DndGrab
-        match (ptr_grab, touch_grab) {
-            (Some((seat, s1, start_data)), Some((_, s2, _))) if s1 >= s2 => {
-                // pointer_grab
-                let grab = DnDGrab::new_pointer(dh, start_data, source, seat.clone());
-                seat.get_pointer().unwrap().set_grab(data, grab, s1, Focus::Keep);
-            }
-            (Some((seat, serial, start_data)), None) => {
+        match (ptr_grab, touch_grab, tool_grab) {
+            (Some((seat, serial, start_data)), _, _) if serial == latest => {
                 // pointer grab
                 let grab = DnDGrab::new_pointer(dh, start_data, source, seat.clone());
                 seat.get_pointer()
                     .unwrap()
                     .set_grab(data, grab, serial, Focus::Keep);
             }
-            (_, Some((seat, serial, start_data))) => {
+            (_, Some((seat, serial, start_data)), _) if serial == latest => {
                 // touch_grab
                 let grab = DnDGrab::new_touch(dh, start_data, source, seat.clone());
                 seat.get_touch().unwrap().set_grab(data, grab, serial);
             }
-            (None, None) => unreachable!(),
+            (_, _, Some(((seat, tool), serial, start_data))) => {
+                // tablet tool grab
+                let grab = DnDGrab::new_tablet_tool(dh, start_data, source, seat);
+                tool.set_grab(data, grab, InputTime::now(), serial, Focus::Keep);
+            }
+            _ => unreachable!(),
         };
 
         Ok(())

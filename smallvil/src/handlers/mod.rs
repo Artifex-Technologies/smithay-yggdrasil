@@ -9,6 +9,7 @@ use crate::Smallvil;
 
 use smithay::input::dnd::{DnDGrab, DndGrabHandler, GrabType, Source};
 use smithay::input::pointer::Focus;
+use smithay::input::tablet::TabletSeatHandler;
 use smithay::input::{Seat, SeatHandler, SeatState};
 use smithay::reexports::wayland_server::Resource;
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
@@ -36,6 +37,10 @@ impl SeatHandler for Smallvil {
         let client = focused.and_then(|s| dh.get_client(s.id()).ok());
         set_data_device_focus(dh, seat, client);
     }
+}
+
+impl TabletSeatHandler for Smallvil {
+    type ToolFocus = WlSurface;
 }
 
 impl PointerConstraintsHandler for Smallvil {}
@@ -73,8 +78,8 @@ impl WaylandDndGrabHandler for Smallvil {
                 let grab = DnDGrab::new_pointer(&self.display_handle, start_data, source, seat);
                 ptr.set_grab(self, grab, serial, Focus::Keep);
             }
-            GrabType::Touch => {
-                // smallvil lacks touch handling
+            GrabType::Touch | GrabType::TabletTool => {
+                // smallvil lacks touch and tablet handling
                 source.cancel();
             }
         }

@@ -29,6 +29,10 @@ This also means the `ServerDndGrabHandler` was removed. The `ClientDndGrabHandle
 a generic `DndGrabHandler` and a specific `WaylandDndGrabHandler`. `WaylandDndGrabHandler::started` needs to
 be implemented and explicitly start a `DnDGrab` for wayland DnD-operations to work.
 
+`DndGrabHandler` and the `Dispatch2` implementation for `wl_data_device` now require `TabletSeatHandler`, with a
+`ToolFocus` that implements `DndFocus`, as a tablet tool can drag as well. `GrabType` and `DndTarget` have a
+new `TabletTool` variant.
+
 `X11WM::start_wm` now needs a `DisplayHandle`-reference and adds requirements for the State type to
 implement `DndGrabHandler` and the `SeatHandler`s `PointerFocus` and `TouchFocus`-types to implement
 the new `DndFocus` trait.
@@ -183,6 +187,8 @@ empty to swallow it (which grabs that swallow key presses in `input` should like
   a client, similar to `PointerHandle::last_enter`, so that compositors can
   accept xdg-activation tokens created after a tap. anvil now does.
 
+- `TabletToolHandle::current_focus` gives what a tablet tool is over, as `PointerHandle::current_focus` does for the pointer.
+
 - `XWayland::spawn_with_inherited_env` starts `Xwayland` with the compositor's
   whole environment, instead of only `PATH` and
   `XDG_RUNTIME_DIR`. This lets `Xwayland` find GPU drivers installed outside
@@ -220,8 +226,8 @@ empty to swallow it (which grabs that swallow key presses in `input` should like
 Internally the same types and traits are used to implement `wayland::data_device` dnd-operations and XDND
 operations (see below).
 
-`DnDGrab` is the new entry-point for DnD operations. It requires `SeatHandler::PointerFocus` or 
-`SeatHandler::TouchFocus` respectively to implement `DndFocus`, which is used to send events to
+`DnDGrab` is the new entry-point for DnD operations. It requires `SeatHandler::PointerFocus`,
+`SeatHandler::TouchFocus` or `TabletSeatHandler::ToolFocus` respectively to implement `DndFocus`, which is used to send events to
 types, which can be targets of DnD operations. `Source` is a new trait for types that represent
 sources of data for DnD operations.
 

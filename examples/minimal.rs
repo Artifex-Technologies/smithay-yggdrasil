@@ -15,7 +15,7 @@ use smithay::{
         },
         winit::{self, WinitEvent},
     },
-    input::{Seat, SeatHandler, SeatState, keyboard::FilterResult},
+    input::{Seat, SeatHandler, SeatState, keyboard::FilterResult, tablet::TabletSeatHandler},
     reexports::wayland_server::{Display, protocol::wl_seat},
     utils::{Rectangle, Serial, Transform},
     wayland::{
@@ -115,6 +115,10 @@ impl SeatHandler for App {
 
     fn focus_changed(&mut self, _seat: &Seat<Self>, _focused: Option<&WlSurface>) {}
     fn cursor_image(&mut self, _seat: &Seat<Self>, _image: smithay::input::pointer::CursorImageStatus) {}
+}
+
+impl TabletSeatHandler for App {
+    type ToolFocus = WlSurface;
 }
 
 impl PointerConstraintsHandler for App {}
