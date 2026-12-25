@@ -155,7 +155,7 @@ use rustix::fs::OFlags;
 use std::{
     cell::RefCell,
     cmp::Reverse,
-    collections::{BinaryHeap, HashMap, VecDeque},
+    collections::{BinaryHeap, HashMap, HashSet, VecDeque},
     ops::Deref,
     os::unix::{
         io::{AsFd, OwnedFd},
@@ -179,14 +179,16 @@ use x11rb::{
         composite::{ConnectionExt as _, Redirect},
         randr::{ConnectionExt as _, Notify, NotifyMask},
         render::{ConnectionExt as _, CreatePictureAux, PictureWrapper},
+        shape::{ConnectionExt as _, SK, SO},
         sync::{ConnectionExt as _, Counter},
         xfixes::ConnectionExt as _,
         xproto::{
-            AtomEnum, CONFIGURE_NOTIFY_EVENT, ChangeWindowAttributesAux, Colormap, ColormapAlloc,
-            ConfigWindow, ConfigureNotifyEvent, ConfigureWindowAux, ConnectionExt, CreateGCAux,
-            CreateWindowAux, CursorWrapper, EventMask, FontWrapper, GcontextWrapper, ImageFormat, InputFocus,
-            NotifyDetail, NotifyMode, PROPERTY_NOTIFY_EVENT, PixmapWrapper, PropMode, Property,
-            PropertyNotifyEvent, QueryExtensionReply, Screen, StackMode, Visualid, WindowClass,
+            Atom, AtomEnum, CONFIGURE_NOTIFY_EVENT, ChangeWindowAttributesAux, ClipOrdering, Colormap,
+            ColormapAlloc, ConfigWindow, ConfigureNotifyEvent, ConfigureWindowAux, ConnectionExt,
+            CreateGCAux, CreateWindowAux, CursorWrapper, EventMask, FontWrapper, GcontextWrapper,
+            ImageFormat, InputFocus, NotifyDetail, NotifyMode, PROPERTY_NOTIFY_EVENT, PixmapWrapper,
+            PropMode, Property, PropertyNotifyEvent, QueryExtensionReply, Screen, StackMode, Visualid,
+            WindowClass,
         },
     },
     rust_connection::{ConnectionError, DefaultStream, RustConnection},
@@ -200,11 +202,13 @@ pub use self::mwm::*;
 pub mod settings;
 use settings::{NameError, Value, XSettings};
 mod selection;
+mod stacking;
 mod surface;
 use self::dnd::XWmDnd;
 pub use self::dnd::XwmOfferData;
 use self::emulation::{EmulatedModes, Monitors};
 use self::selection::*;
+use self::stacking::StackingOrder;
 pub use self::surface::*;
 
 #[allow(missing_docs)]
@@ -637,6 +641,7 @@ pub struct X11Wm {
     client_list: Vec<X11Window>,
     // bottom -> top
     client_list_stacking: Vec<X11Window>,
+    pub(crate) stacking_order: StackingOrder,
 
     is_showing_desktop: bool,
 
@@ -1075,6 +1080,7 @@ impl X11Wm {
             windows: Vec::new(),
             client_list: Vec::new(),
             client_list_stacking: Vec::new(),
+            stacking_order: StackingOrder::default(),
             is_showing_desktop: false,
             focus_release,
             span,
@@ -1543,6 +1549,155 @@ impl X11Wm {
         self.is_showing_desktop
     }
 
+    /// Sets the stacking order of the windows the compositor shows, and keeps input from all other windows.
+    ///
+    /// Xwayland gives the pointer and touch to the topmost window of its own stacking order, whichever surface
+    /// the compositor sent the event to. So `order` has to have all windows that are shown, bottom -> top, as
+    /// they are drawn. That includes override-redirect windows, which are never moved, if `order` has them as
+    /// they already are (see [`X11Wm::sort_by_stacking_order`]): the managed windows are moved around them.
+    ///
+    /// Managed windows that are not in `order`, because they are minimized or on another workspace, are
+    /// passed over by Xwayland and moved below the others. Their clients are not told anything of that.
+    /// Once this was called, new windows are passed over as well, until they are in `order`.
+    ///
+    /// Xwayland is only asked for what is different, and this never waits for it. As long as it did not do what
+    /// it was asked for last, it is not asked for anything else. So call this whenever events were handled, e.g.
+    /// once in every iteration of the event loop: it returns early, if there is nothing to do.
+    ///
+    /// Returns whether Xwayland already has the order. While it does not, [`X11Wm::may_be_above`] and
+    /// [`X11Wm::may_be_passed_over`] tell, which windows that matters for.
+    ///
+    /// Do not combine this with [`X11Wm::raise_window`] or the `update_stacking_order` functions.
+    pub fn set_stacking_order<'a>(
+        &mut self,
+        order: impl IntoIterator<Item = &'a X11Surface>,
+    ) -> Result<bool, ConnectionError> {
+        let known = |window: &&X11Surface| window.xwm_id() == Some(self.id);
+        let order = Vec::from_iter(order.into_iter().filter(known).map(|window| window.window_id()));
+        let stacking = &mut self.stacking_order;
+        if stacking.requested.is_some() {
+            return Ok(false);
+        }
+        if !stacking.outdated && stacking.order.as_ref() == Some(&order) {
+            return Ok(true);
+        }
+        stacking.outdated = false;
+        stacking.restacked_by_client = false;
+
+        // The windows as the X server stacks them: managed ones by their frame
+        let shown = HashSet::<X11Window>::from_iter(order.iter().copied());
+        let mut toplevels = HashMap::new();
+        let mut keep = HashSet::new();
+        let mut hidden = HashSet::new();
+        let mut passed_over = HashSet::new();
+        for surface in &self.windows {
+            let window = surface.window_id();
+            if let Some(frame) = surface.mapped_window_id() {
+                toplevels.insert(window, frame);
+                if !shown.contains(&window) {
+                    passed_over.insert(frame);
+                    // One without a surface is about to be shown, so it stays where it is
+                    if surface.is_mapped() {
+                        hidden.insert(frame);
+                    }
+                }
+            } else if surface.is_override_redirect() && shown.contains(&window) {
+                toplevels.insert(window, window);
+                keep.insert(window);
+            }
+        }
+        let shown = order.iter().filter_map(|window| toplevels.get(window).copied());
+        let bottom = stacking.windows().iter().copied().filter(|w| hidden.contains(w));
+        let wanted = Vec::from_iter(bottom.chain(shown));
+        stacking.order = Some(order);
+
+        let moves = stacking::moves(stacking.windows(), &wanted, &keep);
+        let mut windows = stacking.windows().to_vec();
+        for step in &moves {
+            step.apply(&mut windows);
+        }
+
+        // Windows that are shown again get input after they are moved, and the topmost one first, so that Xwayland
+        // does not give the pointer to one on the way that is below another one in the end
+        let conn = &self.conn;
+        let mut reshaped = false;
+        for frame in passed_over.difference(&stacking.passed_over) {
+            conn.shape_rectangles(SO::SET, SK::INPUT, ClipOrdering::UNSORTED, *frame, 0, 0, &[])?;
+            reshaped = true;
+        }
+        for step in &moves {
+            let aux = ConfigureWindowAux::new()
+                .sibling(step.sibling)
+                .stack_mode(step.mode);
+            conn.configure_window(step.window, &aux)?;
+        }
+        for frame in wanted
+            .iter()
+            .rev()
+            .filter(|w| !passed_over.contains(w) && stacking.passed_over.contains(w))
+        {
+            conn.shape_mask(SO::SET, SK::INPUT, *frame, 0, 0, x11rb::NONE)?;
+            reshaped = true;
+        }
+
+        let positions = stacking::positions(&windows);
+        let mut client_list_stacking = self.client_list_stacking.clone();
+        client_list_stacking.sort_by_key(|w| toplevels.get(w).and_then(|frame| positions.get(frame)));
+        if client_list_stacking != self.client_list_stacking {
+            conn.change_property32(
+                PropMode::REPLACE,
+                self.screen.root,
+                self.atoms._NET_CLIENT_LIST_STACKING,
+                AtomEnum::WINDOW,
+                &client_list_stacking,
+            )?;
+            self.client_list_stacking = client_list_stacking;
+        } else if moves.is_empty() && !reshaped {
+            return Ok(true);
+        }
+
+        stacking.requested = Some(stacking::Request {
+            sequence: request_event(conn, *self.wm_window, self.atoms._NET_CLIENT_LIST_STACKING)?,
+            windows,
+            moved: moves.iter().map(|step| step.window).collect(),
+            passed_over,
+        });
+        conn.flush()?;
+        Ok(false)
+    }
+
+    /// Returns whether a client restacked one of its override-redirect windows since the order was set last.
+    ///
+    /// [`X11Wm::set_stacking_order`] then moves the managed windows around it again. A client that restacks its
+    /// window whenever another one is moved would do so once more, and that never ends. So a compositor should
+    /// not set the order more than once per frame because of this.
+    pub fn is_restacked_by_client(&self) -> bool {
+        self.stacking_order.restacked_by_client
+    }
+
+    /// Sorts windows as the X server stacks them, bottom -> top.
+    ///
+    /// Clients stack their override-redirect windows themselves. So a compositor that draws those in the order
+    /// they have in the X server, can use this when one was mapped or configured.
+    pub fn sort_by_stacking_order(&self, windows: &mut [X11Surface]) {
+        let positions = self.stacking_order.positions();
+        windows.sort_by_cached_key(|w| positions.get(&toplevel(w)).copied());
+    }
+
+    /// Returns whether Xwayland may give input to a window at a place, that another window has as well.
+    ///
+    /// That is, if it has `upper` above `lower`, or may have had since before the last change asked for with
+    /// [`X11Wm::set_stacking_order`].
+    pub fn may_be_above(&self, upper: &X11Surface, lower: &X11Surface) -> bool {
+        self.stacking_order.may_be_above(toplevel(upper), toplevel(lower))
+    }
+
+    /// Returns whether Xwayland may give no input to a window, because it did not take note yet, that the window
+    /// is part of the order set with [`X11Wm::set_stacking_order`].
+    pub fn may_be_passed_over(&self, window: &X11Surface) -> bool {
+        self.stacking_order.may_pass_over(toplevel(window))
+    }
+
     fn colormap_for_visual(&self, visual: Visualid) -> Result<Colormap, ReplyOrIdError> {
         if let Some(colormap) = self.colormaps.borrow().get(&visual) {
             Ok(*colormap)
@@ -1571,17 +1726,8 @@ impl X11Wm {
         let request = EmulatedModes::request(&self.conn, surface.window_id(), property)?;
         state.emulated_modes_request = Some(request);
         self.emulated_modes_requests.push_back((request, surface.clone()));
-        // Any event after the reply tells that it arrived, so have one sent
-        let event = PropertyNotifyEvent {
-            response_type: PROPERTY_NOTIFY_EVENT,
-            sequence: 0,
-            window: *self.wm_window,
-            atom: property,
-            time: x11rb::CURRENT_TIME,
-            state: Property::NEW_VALUE,
-        };
-        self.conn
-            .send_event(false, *self.wm_window, EventMask::NO_EVENT, event)?;
+        // Any event after the reply tells that it arrived
+        request_event(&self.conn, *self.wm_window, property)?;
         self.conn.flush()
     }
 
@@ -1607,6 +1753,35 @@ impl X11Wm {
     }
 }
 
+/// The window the X server stacks: the frame of a managed window.
+fn toplevel(window: &X11Surface) -> X11Window {
+    window.mapped_window_id().unwrap_or_else(|| window.window_id())
+}
+
+/// Whether an event is about this window, and it is one the client places on the screen itself, if it is
+/// override-redirect: not one in a frame, which stays managed until it is unmapped.
+fn is_unframed(surface: &X11Surface, window: X11Window, parent: X11Window, root: X11Window) -> bool {
+    surface.window_id() == window && surface.mapped_window_id().is_none() && parent == root
+}
+
+/// Has the X server send an event, which tells that it handled all requests up to this one.
+fn request_event(
+    conn: &RustConnection,
+    wm_window: X11Window,
+    atom: Atom,
+) -> Result<SequenceNumber, ConnectionError> {
+    let event = PropertyNotifyEvent {
+        response_type: PROPERTY_NOTIFY_EVENT,
+        sequence: 0,
+        window: wm_window,
+        atom,
+        time: x11rb::CURRENT_TIME,
+        state: Property::NEW_VALUE,
+    };
+    let cookie = conn.send_event(false, wm_window, EventMask::NO_EVENT, event)?;
+    Ok(cookie.sequence_number())
+}
+
 fn handle_event<D>(
     loop_handle: &LoopHandle<'_, D>,
     dh: &DisplayHandle,
@@ -1625,6 +1800,10 @@ where
     D: 'static,
 {
     let xwm = state.xwm_state(xwm_id);
+    if let Some(seqno) = event.wire_sequence_number() {
+        xwm.stacking_order.handled(seqno);
+    }
+    xwm.stacking_order.handle_event(xwm.screen.root, &event);
     if let Some(seqno) = event.wire_sequence_number() {
         xwm.receive_emulated_modes(seqno)?;
     }
@@ -1757,6 +1936,12 @@ where
                             attrs.visual,
                             &win_aux,
                         )?;
+                        if xwm.stacking_order.order.is_some() {
+                            // The compositor did not show it yet
+                            let (set, input) = (SO::SET, SK::INPUT);
+                            conn.shape_rectangles(set, input, ClipOrdering::UNSORTED, frame_win, 0, 0, &[])?;
+                            xwm.stacking_order.pass_over(frame_win);
+                        }
                         let cookie2 = conn.reparent_window(win, frame_win, 0, 0)?;
                         conn.map_window(win)?;
 
@@ -1834,7 +2019,7 @@ where
                 .iter()
                 .find(|x|
                       // don't include the reparenting windows
-                      (x.window_id() == n.window && n.override_redirect) ||
+                      (n.override_redirect && is_unframed(x, n.window, n.event, xwm.screen.root)) ||
                       x.mapped_window_id() == Some(n.window))
                 .cloned()
             {
@@ -1960,8 +2145,14 @@ where
                         },
                     );
                 }
-            } else if let Some(surface) = xwm.windows.iter().find(|x| x.window_id() == n.window).cloned() {
-                if surface.is_override_redirect() {
+            } else if let Some(surface) = xwm
+                .windows
+                .iter()
+                .find(|x| is_unframed(x, n.window, n.event, xwm.screen.root))
+                .cloned()
+            {
+                // Client may have changed the override-redirect flag since we last looked, before mapping the window
+                if n.override_redirect || surface.is_override_redirect() {
                     surface.state.lock().unwrap().last_configure = geometry;
                     drop(_guard);
                     state.configure_notify(
@@ -2026,19 +2217,32 @@ where
                     )?;
                     if !surface.is_override_redirect() {
                         let mut state = surface.state.lock().unwrap();
+                        let client_scale = xwm.client_scale.load(Ordering::Acquire);
+                        let mut loc: Point<i32, Client> =
+                            state.last_configure.loc.to_client_precise_round(client_scale);
 
-                        // It is possible that synthetic UnmapNotify will reach us when the window is mapped (eg. quick show-hide sequence),
-                        // honor the request and unmap before reparenting, to make sure it does not remap after reparent
-                        let cookie = conn.unmap_window(n.window)?;
-                        xwm.sequences_to_ignore
-                            .push(Reverse(cookie.sequence_number() as u16));
+                        let attrs = conn.get_window_attributes(n.window)?.reply();
+                        if attrs.is_ok_and(|attrs| attrs.override_redirect) {
+                            // Client unmapped it to place and map it itself from now on. It may have done all of that
+                            // already, then the place is the one it wants on the screen, and the window stays mapped.
+                            let geo = conn.get_geometry(n.window)?.reply()?;
+                            if (geo.x, geo.y) != (0, 0) {
+                                loc = (geo.x as i32, geo.y as i32).into();
+                            }
+                            state.last_configure =
+                                Rectangle::new(loc, (geo.width as i32, geo.height as i32).into())
+                                    .to_f64()
+                                    .to_logical(client_scale)
+                                    .to_i32_round();
+                        } else {
+                            // It is possible that synthetic UnmapNotify will reach us when the window is mapped (eg. quick show-hide sequence),
+                            // honor the request and unmap before reparenting, to make sure it does not remap after reparent
+                            let cookie = conn.unmap_window(n.window)?;
+                            xwm.sequences_to_ignore
+                                .push(Reverse(cookie.sequence_number() as u16));
+                        }
 
-                        conn.reparent_window(
-                            n.window,
-                            xwm.screen.root,
-                            state.last_configure.loc.x as i16,
-                            state.last_configure.loc.y as i16,
-                        )?;
+                        conn.reparent_window(n.window, xwm.screen.root, loc.x as i16, loc.y as i16)?;
                         if let Some(frame) = state.mapped_onto.take() {
                             conn.destroy_window(frame)?;
                             state.frame_configures = Default::default();
@@ -2656,6 +2860,7 @@ where
                         .find(|x| x.window_id() == msg.window || x.mapped_window_id() == Some(msg.window))
                         .cloned()
                     {
+                        xwm.stacking_order.outdated = true;
                         drop(_guard);
 
                         let serial_lo = msg.data.as_data32()[0];

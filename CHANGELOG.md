@@ -250,6 +250,13 @@ another RandR mode. Compositors should send the position of a pointer that rests
 compositors should hold back button presses, scrolling and new touches on the window, and what follows them, as they could be taken
 for another place of the window or for one of a window behind it.
 
+`X11Wm::set_stacking_order` keeps the stacking order of the X server as the compositor draws, override-redirect windows included, and
+has Xwayland pass over windows that are not shown. Xwayland gives the pointer and touch to the topmost window of its own order, so
+without it a minimized window can take input that is meant for the one below it. `X11Wm::sort_by_stacking_order` sorts windows by that
+order, and `X11Wm::may_be_above` and `X11Wm::may_be_passed_over` tell what Xwayland may not have taken note of yet.
+`X11Wm::is_restacked_by_client` tells when a client restacked an override-redirect window itself, so that a compositor can limit how
+often it answers that.
+
 `X11Wm` allows you to remove and clear XSETTINGS settings.
 
 xdg_shell and layer_shell now enforce the client acking a configure before committing a buffer, as required by the protocols.
@@ -381,6 +388,9 @@ the four INCR bytes.
 The XWayland WM now gives a fullscreen window the size of the RandR mode its client picked for that
 monitor, as Xwayland requires to scale it. Previously such windows, mostly games at a lower resolution,
 got the size of the monitor and were not scaled.
+
+A client that makes its window override-redirect only after creating it no longer loses the position it sets before mapping it. One
+that does so while the window is mapped, and then unmaps it and maps it again, no longer has it stay unmapped for good.
 
 `MultiRenderer::cleanup_texture_cache` now also cleans up the devices other than the render and
 target device. Buffers that cannot be imported on the render node directly are imported on their
