@@ -344,6 +344,7 @@ fn serial_commit_hook<D: XWaylandShellHandler + XwmHandler + SeatHandler + 'stat
                         .find(|x| x.window_id() == window || x.mapped_window_id() == Some(window))
                         .cloned()
                     {
+                        xwm.stacking_order.outdated = true;
                         debug!(
                             window = xsurface.window_id(),
                             wl_surface = ?surface.id().protocol_id(),
