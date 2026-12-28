@@ -330,15 +330,7 @@ where
             .is_some_and(|current| focus.as_ref().is_none_or(|(f, _)| f != current))
         {
             // focus changed, we need to make a leave if appropriate
-            if let Some(focus) = self.current_focus.take() {
-                // only leave if there is a data source or we are on the original client
-                focus.leave(data, self.offer_data.as_mut(), &self.seat);
-
-                // disable the offers
-                if let Some(offer_data) = self.offer_data.take() {
-                    offer_data.disable();
-                }
-            }
+            self.leave(data);
         }
 
         if let Some((focus, surface_location)) = focus {
@@ -390,7 +382,26 @@ where
         }
     }
 
+    /// The target is told that the drag left, and its offer is disabled
+    fn leave(&mut self, data: &mut D) {
+        if let Some(focus) = self.current_focus.take() {
+            // only leave if there is a data source or we are on the original client
+            focus.leave(data, self.offer_data.as_mut(), &self.seat);
+
+            // disable the offers
+            if let Some(offer_data) = self.offer_data.take() {
+                offer_data.disable();
+            }
+        }
+    }
+
     fn drop<'a>(&'a mut self, data: &mut D, into_target: impl Fn(&'a F) -> DndTarget<'a, D>) {
+        // a target that went away since the last motion can neither take the drop nor finish it, even if it had
+        // accepted the offer: the same as letting go over nothing
+        if self.current_focus.as_ref().is_some_and(|focus| !focus.alive()) {
+            self.leave(data);
+        }
+
         // the user dropped, proceed to the drop
         let validated = self.offer_data.as_ref().is_some_and(|data| data.validated());
         if let Some(ref focus) = self.current_focus {
@@ -1281,6 +1292,23 @@ mod tests {
         test.motion(250.);
         test.up();
         test.assert_heard(&["first drag leaves", "dropped None false 250,5"], &["cancelled"]);
+    }
+
+    #[test]
+    fn a_tools_drag_let_go_where_its_target_was_is_cancelled_for_its_source() {
+        let mut test = Test::new();
+        test.drag();
+        test.motion(110.);
+        test.assert_heard(&["first drag leaves", "second drag enters 10,5"], &[]);
+        // the target had taken the offer, and goes away under the tool at rest
+        test.second.alive.store(false, Ordering::Relaxed);
+        test.up();
+        // the tool itself comes back to where it was
+        test.assert_heard(
+            &["second drag leaves", "dropped None false 110,5", "second in"],
+            &["cancelled"],
+        );
+        assert!(!test.tool.is_grabbed());
     }
 
     #[test]
