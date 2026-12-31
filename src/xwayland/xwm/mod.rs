@@ -850,7 +850,12 @@ impl X11Wm {
         // Create an X11 connection. XWayland only uses screen 0.
         let screen = 0;
         let stream = DefaultStream::from_unix_stream(connection)?.0;
-        let conn = RustConnection::connect_to_stream(PatientStream::new(stream)?, screen)?;
+        let client_data = client.get_data::<XWaylandClientData>().unwrap();
+        let server = client_data
+            .pidfd()
+            .map(|fd| fd.try_clone_to_owned())
+            .transpose()?;
+        let conn = RustConnection::connect_to_stream(PatientStream::new(stream, server)?, screen)?;
         // What the connection asks for on its own when it is first needed, which the compositor would wait for
         for extension in [
             x11rb::protocol::shape::X11_EXTENSION_NAME,
@@ -1036,7 +1041,6 @@ impl X11Wm {
         conn.set_selection_owner(win, atoms._NET_WM_CM_S0, x11rb::CURRENT_TIME)?;
         conn.flush()?;
 
-        let client_data = client.get_data::<XWaylandClientData>().unwrap();
         let client_scale = client_data.compositor_state.clone_client_scale();
 
         // We need this for the commit hook.
