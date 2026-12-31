@@ -24,7 +24,7 @@ use rustix::{net::Shutdown, process::Signal};
 use tracing::error;
 use x11rb::{
     errors::ConnectionError,
-    protocol::xproto::ConnectionExt as _,
+    protocol::xproto::{ConnectionExt as _, GE_GENERIC_EVENT, KEYMAP_NOTIFY_EVENT},
     rust_connection::{DefaultStream, PollMode, Stream},
     utils::RawFdContainer,
 };
@@ -48,9 +48,12 @@ const MAX_BACKLOG: usize = 32 * 1024 * 1024;
 /// Nothing is ever left out of what is sent, as the X server would do something else then. So once more than
 /// [`MAX_BACKLOG`] is waiting, Xwayland counts as gone: it is killed and the connection is closed, as if it had
 /// ended by itself.
+///
+/// The one kind of event that x11rb would misread is put right as it is read (see [`Packets`]).
 #[derive(Debug)]
 pub(super) struct PatientStream {
     shared: Arc<Shared>,
+    packets: Mutex<Packets>,
     questions: Questions,
 }
 
@@ -82,7 +85,11 @@ impl PatientStream {
         thread::Builder::new()
             .name("xwm-requests".into())
             .spawn(move || writer.send_backlog())?;
-        Ok(PatientStream { shared, questions })
+        Ok(PatientStream {
+            shared,
+            packets: Mutex::default(),
+            questions,
+        })
     }
 
     /// Closes the connection. Whoever waits for something on it gets an error.
@@ -143,7 +150,10 @@ impl Stream for PatientStream {
     }
 
     fn read(&self, buf: &mut [u8], fd_storage: &mut Vec<RawFdContainer>) -> IoResult<usize> {
-        self.shared.stream.read(buf, fd_storage)
+        let mut packets = self.packets.lock().unwrap();
+        let read = self.shared.stream.read(buf, fd_storage)?;
+        packets.follow(&mut buf[..read]);
+        Ok(read)
     }
 
     fn write(&self, buf: &[u8], fds: &mut Vec<RawFdContainer>) -> IoResult<usize> {
@@ -173,6 +183,65 @@ impl Stream for PatientStream {
         backlog.bytes.extend(buf);
         self.shared.changed.notify_all();
         Ok(buf.len())
+    }
+}
+
+/// Follows the packets the X server sends, to find the KeymapNotify events another client sent
+///
+/// The X server writes its count of the requests into everything it sends but a KeymapNotify, which has no room
+/// for it. x11rb knows that, but not of the bit that marks an event as sent by a client (`SendEvent`). It takes
+/// what that client wrote for the count, and from then on no answer belongs to its question. So the bit is
+/// removed here. Nothing else is changed, and the window manager has no use for the event.
+#[derive(Debug, Default)]
+struct Packets {
+    /// The answer to the connection's setup, which comes first, was read
+    is_set_up: bool,
+    /// The begin of the packet that is read, with the length in it
+    head: [u8; 8],
+    head_read: usize,
+    /// Bytes of the packet still to come after that
+    rest: usize,
+}
+
+impl Packets {
+    /// The bit of an event's type that says that a client sent it
+    const SENT: u8 = 0x80;
+
+    fn follow(&mut self, mut bytes: &mut [u8]) {
+        while let Some(first) = bytes.first_mut() {
+            if self.rest > 0 {
+                let skipped = self.rest.min(bytes.len());
+                self.rest -= skipped;
+                bytes = &mut bytes[skipped..];
+                continue;
+            }
+            if self.is_set_up && self.head_read == 0 && *first == KEYMAP_NOTIFY_EVENT | Self::SENT {
+                *first = KEYMAP_NOTIFY_EVENT;
+            }
+            self.head[self.head_read] = *first;
+            self.head_read += 1;
+            bytes = &mut bytes[1..];
+            if self.head_read == self.head.len() {
+                self.head_read = 0;
+                self.rest = self.length() - self.head.len();
+                self.is_set_up = true;
+            }
+        }
+    }
+
+    fn length(&self) -> usize {
+        let [kind, .., a, b, c, d] = self.head;
+        if !self.is_set_up {
+            return 8 + 4 * usize::from(u16::from_ne_bytes([c, d]));
+        }
+        match kind {
+            // A reply
+            1 => 32 + 4 * u32::from_ne_bytes([a, b, c, d]) as usize,
+            kind if kind & !Self::SENT == GE_GENERIC_EVENT => {
+                32 + 4 * u32::from_ne_bytes([a, b, c, d]) as usize
+            }
+            _ => 32,
+        }
     }
 }
 
@@ -309,6 +378,46 @@ mod tests {
             stream.close();
             assert_eq!(reader.join().unwrap(), 0);
         });
+    }
+
+    #[test]
+    fn a_keymap_event_a_client_sent_looks_like_the_servers() {
+        const SENT_KEYMAP: u8 = KEYMAP_NOTIFY_EVENT | 0x80;
+        let packet = |kind: u8, extra: u32| {
+            // Whatever is not the begin of a packet stays
+            let mut packet = vec![SENT_KEYMAP; 32 + 4 * extra as usize];
+            packet[0] = kind;
+            if extra > 0 {
+                packet[4..8].copy_from_slice(&extra.to_ne_bytes());
+            }
+            packet
+        };
+        let mut setup = vec![SENT_KEYMAP; 8 + 4 * 5];
+        setup[6..8].copy_from_slice(&5u16.to_ne_bytes());
+        let mut sent = setup.clone();
+        let mut expected = setup;
+        for (kind, extra, read_as) in [
+            (KEYMAP_NOTIFY_EVENT, 0, KEYMAP_NOTIFY_EVENT),
+            (SENT_KEYMAP, 0, KEYMAP_NOTIFY_EVENT),
+            (1, 9, 1),
+            (SENT_KEYMAP, 0, KEYMAP_NOTIFY_EVENT),
+            (0, 0, 0),
+            (GE_GENERIC_EVENT, 3, GE_GENERIC_EVENT),
+            (GE_GENERIC_EVENT | 0x80, 2, GE_GENERIC_EVENT | 0x80),
+            (SENT_KEYMAP, 0, KEYMAP_NOTIFY_EVENT),
+            (33 | 0x80, 0, 33 | 0x80),
+            (SENT_KEYMAP, 0, KEYMAP_NOTIFY_EVENT),
+        ] {
+            sent.extend(packet(kind, extra));
+            expected.extend(packet(read_as, extra));
+        }
+        // However it is cut into pieces
+        for size in [1, 2, 3, 7, 8, 9, 31, 32, 33, 100, sent.len()] {
+            let mut read = sent.clone();
+            let mut packets = Packets::default();
+            read.chunks_mut(size).for_each(|piece| packets.follow(piece));
+            assert!(read == expected, "pieces of {size}");
+        }
     }
 
     #[test]
