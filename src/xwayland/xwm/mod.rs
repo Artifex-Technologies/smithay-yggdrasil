@@ -143,7 +143,7 @@ use crate::{
         tablet::TabletSeatHandler,
     },
     output::Output,
-    utils::{Client, Logical, Point, Rectangle, Size, x11rb::X11Source},
+    utils::{Client, Logical, Point, Rectangle, Size},
     wayland::{
         selection::SelectionTarget,
         xwayland_shell::{self, XWaylandShellHandler},
@@ -155,7 +155,7 @@ use rustix::fs::OFlags;
 use std::{
     cell::RefCell,
     cmp::Reverse,
-    collections::{BinaryHeap, HashMap, HashSet, VecDeque},
+    collections::{BinaryHeap, HashMap, HashSet},
     ops::Deref,
     os::unix::{
         io::{AsFd, OwnedFd},
@@ -171,13 +171,13 @@ use wayland_server::{DisplayHandle, Resource};
 
 pub use x11rb::protocol::xproto::Window as X11Window;
 use x11rb::{
-    connection::{Connection as _, SequenceNumber},
+    connection::{Connection as _, RequestConnection as _, SequenceNumber},
     errors::{ReplyError, ReplyOrIdError},
-    properties::{WmHints, WmHintsState},
+    properties::WmHintsState,
     protocol::{
         Event,
         composite::{ConnectionExt as _, Redirect},
-        randr::{ConnectionExt as _, Notify, NotifyMask},
+        randr::{ConnectionExt as _, NotifyMask},
         render::{ConnectionExt as _, CreatePictureAux, PictureWrapper},
         shape::{ConnectionExt as _, SK, SO},
         sync::{ConnectionExt as _, Counter},
@@ -191,12 +191,14 @@ use x11rb::{
             WindowClass,
         },
     },
-    rust_connection::{ConnectionError, DefaultStream, RustConnection},
+    rust_connection::{ConnectionError, DefaultStream},
     wrapper::ConnectionExt as _,
 };
 
+mod connection;
 mod dnd;
 mod emulation;
+mod events;
 mod mwm;
 pub use self::mwm::*;
 pub mod settings;
@@ -204,9 +206,11 @@ use settings::{NameError, Value, XSettings};
 mod selection;
 mod stacking;
 mod surface;
+use self::connection::{PatientStream, RustConnection, ask, insist, no_answer, probe};
 use self::dnd::XWmDnd;
 pub use self::dnd::XwmOfferData;
-use self::emulation::{EmulatedModes, Monitors};
+use self::emulation::Monitors;
+use self::events::{Answer, Message, XwmEvents, fetch_primary_output};
 use self::selection::*;
 use self::stacking::StackingOrder;
 pub use self::surface::*;
@@ -221,9 +225,6 @@ mod atoms {
             WL_SURFACE_ID,
             WL_SURFACE_SERIAL,
             _XWAYLAND_RANDR_EMU_MONITOR_RECTS,
-
-            // private
-            _SMITHAY_CLOSE_CONNECTION,
 
             // data formats
             UTF8_STRING,
@@ -622,12 +623,12 @@ pub struct X11Wm {
     servertime_counter: Option<Counter>,
     xsettings: XSettings,
     randr_primary: u32,
+    /// The request the compositor last set it with
+    randr_primary_set: SequenceNumber,
 
     pub(crate) unpaired_surfaces: HashMap<u64, X11Window>,
-    sequences_to_ignore: BinaryHeap<Reverse<u16>>,
+    sequences_to_ignore: BinaryHeap<Reverse<SequenceNumber>>,
     monitors: Monitors,
-    // oldest -> newest
-    emulated_modes_requests: VecDeque<(SequenceNumber, X11Surface)>,
     colormaps: RefCell<HashMap<Visualid, Colormap>>,
 
     // selections
@@ -727,9 +728,6 @@ pub enum SelectionError {
     /// Calloop error occurred trying to register transfer with event loop
     #[error(transparent)]
     Calloop(#[from] calloop::Error),
-    /// Unable to determine internal Atom for given mime-type
-    #[error("Unable to determine ATOM matching mime-type")]
-    UnableToDetermineAtom,
 }
 
 impl From<ConnectionError> for SelectionError {
@@ -852,7 +850,16 @@ impl X11Wm {
         // Create an X11 connection. XWayland only uses screen 0.
         let screen = 0;
         let stream = DefaultStream::from_unix_stream(connection)?.0;
-        let conn = RustConnection::connect_to_stream(stream, screen)?;
+        let conn = RustConnection::connect_to_stream(PatientStream::new(stream)?, screen)?;
+        // What the connection asks for on its own when it is first needed, which the compositor would wait for
+        for extension in [
+            x11rb::protocol::shape::X11_EXTENSION_NAME,
+            x11rb::protocol::render::X11_EXTENSION_NAME,
+            x11rb::protocol::res::X11_EXTENSION_NAME,
+        ] {
+            conn.extension_information(extension)?;
+        }
+        conn.maximum_request_bytes();
         let atoms = Atoms::new(&conn)?.reply()?;
         let screen = conn.setup().roots[0].clone();
         let randr_primary = conn.randr_get_output_primary(screen.root)?.reply()?.output;
@@ -1029,8 +1036,6 @@ impl X11Wm {
         conn.set_selection_owner(win, atoms._NET_WM_CM_S0, x11rb::CURRENT_TIME)?;
         conn.flush()?;
 
-        let source = X11Source::new(Arc::clone(&conn), win, atoms._SMITHAY_CLOSE_CONNECTION);
-
         let client_data = client.get_data::<XWaylandClientData>().unwrap();
         let client_scale = client_data.compositor_state.clone_client_scale();
 
@@ -1049,6 +1054,16 @@ impl X11Wm {
         let clipboard = XWmSelection::new(&conn, &screen, &atoms, atoms.CLIPBOARD)?;
         let primary = XWmSelection::new(&conn, &screen, &atoms, atoms.PRIMARY)?;
         let dnd = XWmDnd::new(&conn, &screen, &atoms)?;
+
+        let monitors = Monitors::default();
+        let source = XwmEvents::new(
+            &conn,
+            atoms,
+            screen.root,
+            sync_supported,
+            monitors.clone(),
+            [&clipboard, &primary, &dnd.selection].map(|selection| *selection.window),
+        )?;
         let wm_window = OwnedX11Window::new(win, &conn);
 
         let (focus_release, focus_release_source) = FocusReleaseHandle::new(&conn)?;
@@ -1067,6 +1082,7 @@ impl X11Wm {
             servertime_counter,
             xsettings,
             randr_primary,
+            randr_primary_set: 0,
             wm_window,
             _xfixes_data,
             clipboard,
@@ -1074,8 +1090,7 @@ impl X11Wm {
             dnd,
             unpaired_surfaces: Default::default(),
             sequences_to_ignore: Default::default(),
-            monitors: Default::default(),
-            emulated_modes_requests: Default::default(),
+            monitors,
             colormaps: Default::default(),
             windows: Vec::new(),
             client_list: Vec::new(),
@@ -1089,14 +1104,20 @@ impl X11Wm {
         let event_handle = handle.downgrade();
         let dh = dh.clone();
         handle.insert_source(source, move |event, _, data| match event {
-            calloop::channel::Event::Msg(event) => {
+            Message::Outdated(window, property) => {
+                let xwm = data.xwm_state(id);
+                if let Some(surface) = xwm.windows.iter().find(|x| x.window_id() == window) {
+                    surface.outdate_property(property);
+                }
+            }
+            Message::Event(sequence, event, answer) => {
                 if let Some(event_handle) = event_handle.upgrade() {
-                    if let Err(err) = handle_event(&event_handle, &dh, data, id, event) {
+                    if let Err(err) = handle_event(&event_handle, &dh, data, id, sequence, event, answer) {
                         warn!(id = id.0, err = ?err, "Failed to handle X11 event");
                     }
                 }
             }
-            calloop::channel::Event::Closed => {
+            Message::Closed => {
                 // The compositor may drop the X11Wm in `disconnected`. End first what still waits on
                 // Xwayland: each transfer's event source looks the X11Wm up through `xwm_state`, and a
                 // drop on an X11 window will never be finished.
@@ -1291,10 +1312,11 @@ impl X11Wm {
     ) -> Result<(), ReplyOrIdError> {
         assert!(pixels.len() >= size.w as usize * size.h as usize * 4usize);
         let pixmap = PixmapWrapper::create_pixmap(&*self.conn, 32, self.screen.root, size.w, size.h)?;
-        let Some(render_format) = self
-            .conn
-            .render_query_pict_formats()?
-            .reply_unchecked()?
+        let formats = ask(&self.conn, |conn| {
+            conn.render_query_pict_formats()?.reply_unchecked()
+        });
+        let Some(render_format) = formats
+            .unwrap_or_else(|| Err(no_answer()))?
             .unwrap_or_default()
             .formats
             .into_iter()
@@ -1379,11 +1401,6 @@ impl X11Wm {
             "Send request from XWayland",
         );
 
-        let atom = atom_from_mime(&mime_type, &self.conn, &self.atoms)?
-            .ok_or(SelectionError::UnableToDetermineAtom)?;
-
-        debug!("Mime-type {:?} / Atom {:?}", mime_type, atom);
-
         if let Err(err) = rustix::fs::fcntl_setfl(&fd, OFlags::WRONLY | OFlags::NONBLOCK) {
             warn!(?err, "Failed to restrict wl file descriptor");
         }
@@ -1402,18 +1419,17 @@ impl X11Wm {
             self.screen.root_visual,
             &CreateWindowAux::new().event_mask(EventMask::PROPERTY_CHANGE),
         )?;
-        self.conn.convert_selection(
-            incoming_window,
-            selection.atom,
-            atom,
-            self.atoms._WL_SELECTION,
-            x11rb::CURRENT_TIME,
-        )?;
-        self.conn.flush()?;
-
         selection.pending_transfers.lock().unwrap().insert(
             incoming_window,
             (OwnedX11Window::new(incoming_window, &self.conn), fd),
+        );
+        request_selection(
+            &self.conn,
+            &self.atoms,
+            incoming_window,
+            selection.atom,
+            mime_type,
+            x11rb::CURRENT_TIME,
         );
         Ok(())
     }
@@ -1453,70 +1469,38 @@ impl X11Wm {
 
     /// Gets the current primary output as advertised by xrandr
     pub fn get_randr_primary_output(&self) -> Result<Option<String>, ReplyError> {
-        let current_primary = self
-            .conn
-            .randr_get_output_primary(self.screen.root)?
-            .reply()?
-            .output;
-        if current_primary == x11rb::NONE {
-            return Ok(None);
-        }
-
-        let res = self
-            .conn
-            .randr_get_screen_resources_current(self.screen.root)?
-            .reply()?;
-        let info = self
-            .conn
-            .randr_get_output_info(current_primary, res.config_timestamp)?
-            .reply()?;
-        Ok(Some(
-            std::str::from_utf8(&info.name)
-                .expect("X11 protocol violation, output name not utf-8")
-                .to_string(),
-        ))
+        let root = self.screen.root;
+        let primary = ask(&self.conn, move |conn| fetch_primary_output(conn, root));
+        let primary = primary.unwrap_or_else(|| Err(no_answer()))?;
+        Ok(primary.and_then(|primary| primary.name))
     }
 
     /// Updates the primary output as advertised by xrandr
+    ///
+    /// If Xwayland does not answer, this returns an error, and the output is updated once it does.
     pub fn set_randr_primary_output(&mut self, output: Option<&Output>) -> Result<(), PrimaryOutputError> {
-        let current_primary = self
-            .conn
-            .randr_get_output_primary(self.screen.root)?
-            .reply()?
-            .output;
-        let Some(output) = output else {
-            if current_primary != x11rb::NONE {
-                self.conn
-                    .randr_set_output_primary(self.screen.root, x11rb::NONE)?;
-                self.conn.flush()?;
-            }
-            self.randr_primary = x11rb::NONE;
-            return Ok(());
-        };
+        let root = self.screen.root;
+        let name = output.map(|output| output.name());
+        let primary = insist(&self.conn, move |conn| {
+            set_primary_output(conn, root, name.as_deref())
+        });
+        (self.randr_primary, self.randr_primary_set) = primary.unwrap_or_else(|| Err(no_answer().into()))?;
+        Ok(())
+    }
 
-        let res = self
-            .conn
-            .randr_get_screen_resources_current(self.screen.root)?
-            .reply()?;
-        for output_xid in res.outputs {
-            let info = self
-                .conn
-                .randr_get_output_info(output_xid, res.config_timestamp)?
-                .reply()?;
-            let name =
-                std::str::from_utf8(&info.name).expect("X11 protocol violation, output name not utf-8");
-            if name == output.name() {
-                // we got our output
-                if output_xid != current_primary {
-                    self.conn.randr_set_output_primary(self.screen.root, output_xid)?;
-                    self.conn.flush()?;
-                }
-                self.randr_primary = output_xid;
-                return Ok(());
-            }
+    /// Returns whether Xwayland did not answer the last question in time, and still does not.
+    ///
+    /// Nothing of the window manager waits for it then.
+    pub fn is_silent(&self) -> bool {
+        self.conn.stream().is_silent()
+    }
+
+    /// Tells that the compositor waited for something of Xwayland and it did not come in time, so that
+    /// the window manager does not wait for it as well: [`X11Wm::is_silent`] is true until Xwayland answers.
+    pub fn waited_in_vain(&self) {
+        if !self.is_silent() {
+            probe(&self.conn);
         }
-
-        Err(PrimaryOutputError::OutputUnknown)
     }
 
     /// Sets the state of the "showing desktop" flag
@@ -1704,52 +1688,10 @@ impl X11Wm {
         } else {
             let colormap = self.conn.generate_id()?;
             self.conn
-                .create_colormap(ColormapAlloc::NONE, colormap, self.screen.root, visual)?
-                .check()?;
+                .create_colormap(ColormapAlloc::NONE, colormap, self.screen.root, visual)?;
             self.colormaps.borrow_mut().insert(visual, colormap);
             Ok(colormap)
         }
-    }
-
-    /// Requests the emulated RandR modes of a window, as its property with them changed.
-    ///
-    /// The client may change it as often as it likes. So this does not wait for the reply, and there is only
-    /// one request for a window at a time. If its reply did not arrive before the event for another change,
-    /// then the server did not get to the request before that change, and the reply will have it.
-    fn request_emulated_modes(&mut self, surface: &X11Surface) -> Result<(), ConnectionError> {
-        let mut state = surface.state.lock().unwrap();
-        if state.emulated_modes_request.is_some() {
-            return Ok(());
-        }
-
-        let property = self.atoms._XWAYLAND_RANDR_EMU_MONITOR_RECTS;
-        let request = EmulatedModes::request(&self.conn, surface.window_id(), property)?;
-        state.emulated_modes_request = Some(request);
-        self.emulated_modes_requests.push_back((request, surface.clone()));
-        // Any event after the reply tells that it arrived
-        request_event(&self.conn, *self.wm_window, property)?;
-        self.conn.flush()
-    }
-
-    /// Takes the emulated RandR modes, whose reply arrived before an event with this sequence number.
-    fn receive_emulated_modes(&mut self, seqno: u16) -> Result<(), X11SurfaceError> {
-        while let Some((request, surface)) = self.emulated_modes_requests.pop_front() {
-            // Sequence numbers wrap around, see `handle_event`
-            if seqno.wrapping_sub(request as u16) > u16::MAX / 2 {
-                self.emulated_modes_requests.push_front((request, surface));
-                break;
-            }
-            let modes = EmulatedModes::reply(&self.conn, request, &self.monitors)?;
-            // Unless they were fetched since (see `X11Surface::send_configure`)
-            let mut state = surface.state.lock().unwrap();
-            let request = state.emulated_modes_request.take_if(|last| *last == request);
-            let alive = state.alive;
-            drop(state);
-            if alive && request.is_some() {
-                surface.update_emulated_modes(modes)?;
-            }
-        }
-        Ok(())
     }
 }
 
@@ -1787,7 +1729,9 @@ fn handle_event<D>(
     dh: &DisplayHandle,
     state: &mut D,
     xwm_id: XwmId,
+    sequence: SequenceNumber,
     event: Event,
+    answer: Answer,
 ) -> Result<(), Box<dyn std::error::Error>>
 where
     D: XwmHandler,
@@ -1800,31 +1744,20 @@ where
     D: 'static,
 {
     let xwm = state.xwm_state(xwm_id);
-    if let Some(seqno) = event.wire_sequence_number() {
-        xwm.stacking_order.handled(seqno);
-    }
+    xwm.stacking_order.handled(sequence);
     xwm.stacking_order.handle_event(xwm.screen.root, &event);
-    if let Some(seqno) = event.wire_sequence_number() {
-        xwm.receive_emulated_modes(seqno)?;
-    }
     let _guard = xwm.span.enter();
     let conn = xwm.conn.clone();
 
     let mut should_ignore = false;
-    if let Some(seqno) = event.wire_sequence_number() {
-        // Check sequences_to_ignore and remove entries with old (=smaller) numbers.
-        while let Some(&Reverse(to_ignore)) = xwm.sequences_to_ignore.peek() {
-            // Sequence numbers can wrap around, so we cannot simply check for
-            // "to_ignore <= seqno". This is equivalent to "to_ignore - seqno <= 0", which is what we
-            // check instead. Since sequence numbers are unsigned, we need a trick: We decide
-            // that values from [MAX/2, MAX] count as "<= 0" and the rest doesn't.
-            if to_ignore.wrapping_sub(seqno) <= u16::MAX / 2 {
-                // If the two sequence numbers are equal, this event should be ignored.
-                should_ignore = to_ignore == seqno;
-                break;
-            }
-            xwm.sequences_to_ignore.pop();
+    // Check sequences_to_ignore and remove entries with old (=smaller) numbers.
+    while let Some(&Reverse(to_ignore)) = xwm.sequences_to_ignore.peek() {
+        if to_ignore >= sequence {
+            // If the two sequence numbers are equal, this event should be ignored.
+            should_ignore = to_ignore == sequence;
+            break;
         }
+        xwm.sequences_to_ignore.pop();
     }
 
     trace!(
@@ -1841,32 +1774,10 @@ where
 
     match event {
         Event::CreateNotify(n) => {
-            if n.window == *xwm.wm_window
-                || n.window == *xwm.xsettings.window
-                || xwm.clipboard.has_window(&n.window)
-                || xwm.primary.has_window(&n.window)
-                || xwm.dnd.has_window(&n.window)
-            {
+            // None of our own, and none that is only for input
+            let Answer::Window(geo, properties) = answer else {
                 return Ok(());
-            }
-
-            let attrs = conn.get_window_attributes(n.window)?.reply()?;
-            if attrs.class != WindowClass::INPUT_OUTPUT {
-                return Ok(());
-            }
-
-            xwm.conn.change_window_attributes(
-                n.window,
-                &ChangeWindowAttributesAux::new()
-                    .event_mask(EventMask::PROPERTY_CHANGE | EventMask::FOCUS_CHANGE),
-            )?;
-            xwm.conn.flush()?;
-
-            if xwm.windows.iter().any(|s| s.mapped_window_id() == Some(n.window)) {
-                return Ok(());
-            }
-
-            let geo = conn.get_geometry(n.window)?.reply()?;
+            };
             let geometry = Rectangle::<i32, Client>::new(
                 (geo.x as i32, geo.y as i32).into(),
                 (geo.width as i32, geo.height as i32).into(),
@@ -1885,7 +1796,7 @@ where
                 geometry,
                 xwm.dnd.xdnd_active.clone(),
             );
-            surface.update_properties()?;
+            surface.update_properties(&properties);
             xwm.windows.push(surface.clone());
 
             drop(_guard);
@@ -1898,11 +1809,11 @@ where
         Event::MapRequest(r) => {
             if let Some(surface) = xwm.windows.iter().find(|x| x.window_id() == r.window).cloned() {
                 if surface.state.lock().unwrap().mapped_onto.is_none() {
+                    let Answer::Map(attrs, geo, properties) = answer else {
+                        // It is gone already
+                        return Ok(());
+                    };
                     // we reparent windows, because a lot of stuff expects, that we do
-                    let geo_cookie = conn.get_geometry(r.window)?;
-                    let attrs_cookie = conn.get_window_attributes(r.window)?;
-                    let geo = geo_cookie.reply()?;
-                    let attrs = attrs_cookie.reply()?;
                     let colormap = xwm.colormap_for_visual(attrs.visual)?;
 
                     let win = r.window;
@@ -1949,10 +1860,8 @@ where
                         // of the reparent_window() request, thus remember its sequence number. The
                         // grab_server()/ungrab_server() is done so that the server does not handle other clients
                         // in-between, which could cause other events to get the same sequence number.
-                        xwm.sequences_to_ignore
-                            .push(Reverse(cookie1.sequence_number() as u16));
-                        xwm.sequences_to_ignore
-                            .push(Reverse(cookie2.sequence_number() as u16));
+                        xwm.sequences_to_ignore.push(Reverse(cookie1.sequence_number()));
+                        xwm.sequences_to_ignore.push(Reverse(cookie2.sequence_number()));
                     }
 
                     surface.state.lock().unwrap().mapped_onto = Some(frame_win);
@@ -1968,10 +1877,7 @@ where
                     // Per EWMH spec, clients may set _NET_WM_STATE prior to mapping
                     // and the window manager must respect it.
                     let mut hidden_in_property = false;
-                    if let Ok(reply) = conn
-                        .get_property(false, win, xwm.atoms._NET_WM_STATE, AtomEnum::ATOM, 0, 1024)?
-                        .reply()
-                    {
+                    if let Some(reply) = properties.get(xwm.atoms._NET_WM_STATE) {
                         if let Some(states) = reply.value32() {
                             let mut state_lock = surface.state.lock().unwrap();
                             for atom in states {
@@ -1983,9 +1889,10 @@ where
 
                     // Read initial _NET_WM_DESKTOP set by the client before mapping.  The client
                     // can set this to request which workspace it should first appear on.
-                    surface.update_net_wm_desktop()?;
+                    surface.update_net_wm_desktop(&properties);
 
-                    if let Ok(Some(hints)) = WmHints::get(&*conn, win)?.reply_unchecked() {
+                    surface.update_hints(&properties);
+                    if let Some(hints) = surface.hints() {
                         let mut state = surface.state.lock().unwrap();
                         if matches!(hints.initial_state, Some(WmHintsState::Iconic)) {
                             state.net_state.insert(xwm.atoms._NET_WM_STATE_HIDDEN);
@@ -2130,7 +2037,7 @@ where
             {
                 let geometry = {
                     let mut state = surface.state.lock().unwrap();
-                    state.frame_configures.notified(n.sequence, geometry)
+                    state.frame_configures.notified(sequence, geometry)
                 };
                 if let Some(geometry) = geometry {
                     drop(_guard);
@@ -2221,11 +2128,17 @@ where
                         let mut loc: Point<i32, Client> =
                             state.last_configure.loc.to_client_precise_round(client_scale);
 
-                        let attrs = conn.get_window_attributes(n.window)?.reply();
-                        if attrs.is_ok_and(|attrs| attrs.override_redirect) {
+                        // Asked here and not as the event was read: no client changes that until the server is ungrabbed.
+                        let window = n.window;
+                        let placed_itself = ask(&conn, move |conn| -> Result<_, ReplyError> {
+                            if !conn.get_window_attributes(window)?.reply()?.override_redirect {
+                                return Ok(None);
+                            }
+                            Ok(Some(conn.get_geometry(window)?.reply()?))
+                        });
+                        if let Some(Ok(Some(geo))) = placed_itself {
                             // Client unmapped it to place and map it itself from now on. It may have done all of that
                             // already, then the place is the one it wants on the screen, and the window stays mapped.
-                            let geo = conn.get_geometry(n.window)?.reply()?;
                             if (geo.x, geo.y) != (0, 0) {
                                 loc = (geo.x as i32, geo.y as i32).into();
                             }
@@ -2234,12 +2147,13 @@ where
                                     .to_f64()
                                     .to_logical(client_scale)
                                     .to_i32_round();
-                        } else {
+                        } else if placed_itself.is_some() || event_sent_by_client {
                             // It is possible that synthetic UnmapNotify will reach us when the window is mapped (eg. quick show-hide sequence),
-                            // honor the request and unmap before reparenting, to make sure it does not remap after reparent
+                            // honor the request and unmap before reparenting, to make sure it does not remap after reparent.
+                            // (After a real one it is only mapped, if the client did that itself. So without an answer it is left
+                            // as it is.)
                             let cookie = conn.unmap_window(n.window)?;
-                            xwm.sequences_to_ignore
-                                .push(Reverse(cookie.sequence_number() as u16));
+                            xwm.sequences_to_ignore.push(Reverse(cookie.sequence_number()));
                         }
 
                         conn.reparent_window(n.window, xwm.screen.root, loc.x as i16, loc.y as i16)?;
@@ -2325,32 +2239,9 @@ where
 
             match n.target {
                 x if x == xwm.atoms.TARGETS => {
-                    if let Some(prop) = conn
-                        .get_property(
-                            true,
-                            *selection.window,
-                            xwm.atoms._WL_SELECTION,
-                            AtomEnum::ANY,
-                            0,
-                            4096,
-                        )?
-                        .reply_unchecked()?
-                    {
-                        if prop.type_ == AtomEnum::ATOM.into() {
-                            if let Some(values) = prop.value32() {
-                                let mime_types = values
-                                    .filter_map(|val| match val {
-                                        val if val == xwm.atoms.TARGETS || val == xwm.atoms.TIMESTAMP => None,
-                                        val => mime_from_atom(val, &conn, &xwm.atoms).transpose(),
-                                    })
-                                    .collect::<Result<Vec<String>, _>>()?;
-
-                                if let Some(selection) = selection.type_() {
-                                    drop(_guard);
-                                    XwmHandler::new_selection(state, xwm_id, selection, mime_types);
-                                }
-                            }
-                        }
+                    if let (Some(selection), Answer::MimeTypes(mime_types)) = (selection.type_(), answer) {
+                        drop(_guard);
+                        XwmHandler::new_selection(state, xwm_id, selection, mime_types);
                     }
                 }
                 x if x == AtomEnum::NONE.into() => {
@@ -2386,8 +2277,6 @@ where
                                         return Ok(PostAction::Remove);
                                     }
                                     let xwm = data.xwm_state(xwm_id);
-                                    let conn = &xwm.conn;
-                                    let atoms = &xwm.atoms;
                                     let selection = match atom {
                                         x if x == xwm.atoms.CLIPBOARD => &mut xwm.clipboard,
                                         x if x == xwm.atoms.PRIMARY => &mut xwm.primary,
@@ -2395,14 +2284,14 @@ where
                                         _ => unreachable!(),
                                     };
                                     if let Some(transfer) = selection.incoming.get_mut(&incoming_window) {
-                                        match write_selection_callback(fd.as_fd(), conn, atoms, transfer) {
-                                            Ok(IncomingAction::WaitForWritable) => {
+                                        match write_selection_callback(fd.as_fd(), transfer) {
+                                            IncomingAction::WaitForWritable => {
                                                 return Ok(PostAction::Continue);
                                             }
-                                            Ok(IncomingAction::WaitForProperty) if !transfer.incr_done => {
+                                            IncomingAction::WaitForProperty if !transfer.incr_done => {
                                                 return Ok(PostAction::Disable);
                                             }
-                                            Ok(_) | Err(_) => {
+                                            IncomingAction::WaitForProperty | IncomingAction::Done => {
                                                 selection
                                                     .incoming
                                                     .remove(&incoming_window)
@@ -2429,23 +2318,13 @@ where
                         selection.incoming.get_mut(&incoming_window).unwrap()
                     };
 
-                    if let Some(prop) = conn
-                        .get_property(
-                            true,
-                            *transfer.window,
-                            xwm.atoms._WL_SELECTION,
-                            AtomEnum::ANY,
-                            0,
-                            0x1fffffff,
-                        )?
-                        .reply_unchecked()?
-                    {
+                    if let Answer::Selection(prop) = answer {
                         let type_ = prop.type_;
                         if type_ == xwm.atoms.INCR {
                             transfer.incr = true;
                             return Ok(());
                         } else if transfer.token.is_some() {
-                            transfer.read_selection_prop(prop);
+                            transfer.read_selection_prop(&prop);
                             let _ = loop_handle.enable(transfer.token.as_ref().unwrap());
                         } else {
                             selection.incoming.remove(&n.requestor);
@@ -2518,25 +2397,20 @@ where
                             return Ok(());
                         }
 
-                        let targets = [xwm.atoms.TARGETS, xwm.atoms.TIMESTAMP]
-                            .iter()
-                            .copied()
-                            .chain(
-                                selection
-                                    .mime_types
-                                    .iter()
-                                    .filter_map(|mime| atom_from_mime(mime, &conn, &xwm.atoms).ok()?),
-                            )
-                            .collect::<Vec<u32>>();
-                        trace!(requstor = n.requestor, ?targets, "Sending TARGETS");
-                        conn.change_property32(
-                            PropMode::REPLACE,
-                            n.requestor,
-                            n.property,
-                            AtomEnum::ATOM,
-                            &targets,
-                        )?;
-                        send_selection_notify_resp(&conn, &n, true)?;
+                        let (mime_types, atoms) = (selection.mime_types.clone(), xwm.atoms);
+                        insist(&conn, move |conn| -> Result<(), ReplyOrIdError> {
+                            let mut targets = vec![atoms.TARGETS, atoms.TIMESTAMP];
+                            targets.extend(intern_mimes(conn, &mime_types, &atoms)?);
+                            trace!(requstor = n.requestor, ?targets, "Sending TARGETS");
+                            conn.change_property32(
+                                PropMode::REPLACE,
+                                n.requestor,
+                                n.property,
+                                AtomEnum::ATOM,
+                                &targets,
+                            )?;
+                            send_selection_notify_resp(conn, &n, true)
+                        });
                     }
                     x if x == xwm.atoms.TIMESTAMP => {
                         trace!(
@@ -2566,7 +2440,11 @@ where
                             return Ok(());
                         }
 
-                        let Some(mime_type) = mime_from_atom(target, &conn, &xwm.atoms)? else {
+                        let mime_type = match answer {
+                            Answer::MimeTypes(mime_types) => mime_types.into_iter().next(),
+                            _ => None,
+                        };
+                        let Some(mime_type) = mime_type else {
                             debug!("Unable to determine mime type from atom: {}", target);
                             send_selection_notify_resp(&conn, &n, false)?;
                             return Ok(());
@@ -2699,17 +2577,7 @@ where
                 } {
                     let transfer = selection.incoming.get_mut(&n.window).unwrap();
                     if transfer.incr {
-                        if let Some(prop) = conn
-                            .get_property(
-                                true,
-                                *transfer.window,
-                                xwm.atoms._WL_SELECTION,
-                                AtomEnum::ANY,
-                                0,
-                                0x1fffffff,
-                            )?
-                            .reply_unchecked()?
-                        {
+                        if let Answer::Selection(prop) = &answer {
                             if prop.value_len == 0 {
                                 debug!(?transfer, "Incr Transfer complete!");
                                 if transfer.source_data.is_empty() {
@@ -2727,10 +2595,6 @@ where
                             }
                         }
                     }
-                }
-            } else if n.atom == xwm.atoms._NET_WM_SYNC_REQUEST_COUNTER {
-                if let Some(surface) = xwm.windows.iter().find(|w| w.window_id() == n.window).cloned() {
-                    surface.init_net_wm_sync_request()?;
                 }
             }
 
@@ -2785,10 +2649,13 @@ where
             }
 
             if let Some(surface) = xwm.windows.iter().find(|x| x.window_id() == n.window).cloned() {
-                if n.atom == xwm.atoms._XWAYLAND_RANDR_EMU_MONITOR_RECTS {
-                    drop(_guard);
-                    xwm.request_emulated_modes(&surface)?;
-                } else if let Some(property) = surface.update_property(n.atom)? {
+                match answer {
+                    Answer::Properties(properties) => surface.update_property(n.atom, &properties),
+                    Answer::Modes(modes) => surface.update_emulated_modes(modes)?,
+                    // Without a new value the compositor is told as well
+                    _ => {}
+                }
+                if let Some(property) = surface.window_property(n.atom) {
                     drop(_guard);
                     state.property_notify(xwm_id, surface, property);
                 }
@@ -2821,13 +2688,6 @@ where
             }
         }
         Event::ClientMessage(msg) => {
-            if let Some(reply) = conn.get_atom_name(msg.type_)?.reply_unchecked()? {
-                trace!(
-                    event = std::str::from_utf8(&reply.name).unwrap(),
-                    message = ?msg,
-                    "got X11 client event message",
-                );
-            }
             match msg.type_ {
                 x if x == xwm.atoms.WL_SURFACE_ID => {
                     let wid = msg.data.as_data32()[0];
@@ -2919,12 +2779,8 @@ where
                             2 => "TOGGLE",
                             _ => "Unknown",
                         },
-                        conn.get_atom_name(data[1])?
-                            .reply_unchecked()?
-                            .map(|reply| String::from_utf8(reply.name)),
-                        conn.get_atom_name(data[2])?
-                            .reply_unchecked()?
-                            .map(|reply| String::from_utf8(reply.name)),
+                        data[1],
+                        data[2],
                     );
                     if let Some(surface) = xwm.windows.iter().find(|x| x.window_id() == msg.window).cloned() {
                         drop(_guard);
@@ -3124,15 +2980,7 @@ where
                             }
                         }
 
-                        _ => {
-                            debug!(
-                                "Unhandled WM_PROTOCOLS client msg of type {:?}",
-                                String::from_utf8(
-                                    conn.get_atom_name(data[0])?.reply_unchecked()?.unwrap().name
-                                )
-                                .ok()
-                            )
-                        }
+                        x => debug!("Unhandled WM_PROTOCOLS client msg of type {x}"),
                     }
                 }
                 x if x == xwm.atoms._NET_SHOWING_DESKTOP => {
@@ -3159,7 +3007,11 @@ where
                 }
                 // Dnd events incoming
                 x if x == xwm.atoms.XdndEnter => {
-                    xwm.dnd.handle_enter(msg.data)?;
+                    let mime_types = match answer {
+                        Answer::MimeTypes(mime_types) => Some(mime_types),
+                        _ => None,
+                    };
+                    xwm.dnd.handle_enter(msg.data, mime_types);
                 }
                 x if x == xwm.atoms.XdndPosition => {
                     xwm.dnd.handle_position(msg.data)?;
@@ -3170,27 +3022,16 @@ where
                 x if x == xwm.atoms.XdndDrop => {
                     xwm.dnd.handle_drop(msg.data)?;
                 }
-                x => {
-                    debug!(
-                        "Unhandled client msg of type {:?}",
-                        String::from_utf8(conn.get_atom_name(x)?.reply_unchecked()?.unwrap().name).ok()
-                    )
-                }
+                x => debug!("Unhandled client msg of type {x}"),
             }
         }
-        Event::RandrNotify(n) => {
-            if n.sub_code == Notify::OUTPUT_CHANGE {
-                let current_primary = xwm
-                    .conn
-                    .randr_get_output_primary(xwm.screen.root)?
-                    .reply()?
-                    .output;
-                if current_primary != xwm.randr_primary {
-                    xwm.randr_primary = current_primary;
-                    let primary_name = xwm.get_randr_primary_output().unwrap();
+        Event::RandrNotify(_) => {
+            if let Answer::PrimaryOutput(primary) = answer {
+                // One asked before the compositor set it is no longer true
+                if primary.asked >= xwm.randr_primary_set && primary.output != xwm.randr_primary {
+                    xwm.randr_primary = primary.output;
                     drop(_guard);
-
-                    state.randr_primary_output_change(xwm_id, primary_name);
+                    state.randr_primary_output_change(xwm_id, primary.name);
                 }
             }
         }
@@ -3202,9 +3043,7 @@ where
 
             xwm.dnd.update_screen(&xwm.screen)?;
 
-            xwm.monitors.changed();
-            if xwm.windows.iter().any(|surface| surface.has_emulated_modes()) {
-                let monitors = xwm.monitors.get(&conn)?;
+            if let Answer::Monitors(monitors) = answer {
                 for surface in xwm.windows.iter() {
                     surface.monitors_changed(&monitors)?;
                 }
@@ -3272,32 +3111,80 @@ fn send_configure_notify(
     Ok(())
 }
 
-fn mime_from_atom(
-    atom: u32,
-    conn: &impl ConnectionExt,
-    atoms: &Atoms,
-) -> Result<Option<String>, ConnectionError> {
-    Ok(match atom {
-        x if x == atoms.TEXT => Some("text/plain".to_string()),
-        x if x == atoms.UTF8_STRING => Some("text/plain;charset=utf-8".to_string()),
-        x => conn
-            .get_atom_name(x)?
-            .reply_unchecked()?
-            .and_then(|reply| String::from_utf8(reply.name).ok()),
-    })
+/// The atoms of mime types, or `None` if the X server does not answer.
+fn atoms_from_mimes(mimes: &[String], conn: &Arc<RustConnection>, atoms: &Atoms) -> Option<Vec<Atom>> {
+    let (mimes, atoms) = (mimes.to_vec(), *atoms);
+    ask(conn, move |conn| intern_mimes(conn, &mimes, &atoms))?.ok()
 }
 
-fn atom_from_mime(
-    mime: &(impl AsRef<str> + ?Sized),
-    conn: &impl ConnectionExt,
+fn intern_mimes(
+    conn: &RustConnection,
+    mimes: &[String],
     atoms: &Atoms,
-) -> Result<Option<u32>, ConnectionError> {
-    Ok(match mime.as_ref() {
-        "text/plain" => Some(atoms.TEXT),
-        "text/plain;charset=utf-8" => Some(atoms.UTF8_STRING),
-        mime => conn
-            .intern_atom(false, mime.as_bytes())?
-            .reply_unchecked()?
-            .map(|reply| reply.atom),
-    })
+) -> Result<Vec<Atom>, ConnectionError> {
+    let requests = mimes.iter().map(|mime| match mime.as_str() {
+        "text/plain" => Ok(Ok(atoms.TEXT)),
+        "text/plain;charset=utf-8" => Ok(Ok(atoms.UTF8_STRING)),
+        mime => conn.intern_atom(false, mime.as_bytes()).map(Err),
+    });
+    let requests = requests.collect::<Result<Vec<_>, _>>()?;
+    let atoms = requests.into_iter().filter_map(|request| match request {
+        Ok(atom) => Some(Ok(atom)),
+        Err(cookie) => Some(cookie.reply_unchecked().transpose()?.map(|reply| reply.atom)),
+    });
+    atoms.collect()
+}
+
+/// Asks the owner of a selection to write its data of this type to the `_WL_SELECTION` property of `requestor`.
+///
+/// An X server that does not answer is asked as well, so the data only comes later then.
+fn request_selection(
+    conn: &Arc<RustConnection>,
+    atoms: &Atoms,
+    requestor: X11Window,
+    selection: Atom,
+    mime_type: String,
+    time: u32,
+) {
+    let atoms = *atoms;
+    insist(conn, move |conn| -> Result<(), ConnectionError> {
+        for target in intern_mimes(conn, &[mime_type], &atoms)? {
+            conn.convert_selection(requestor, selection, target, atoms._WL_SELECTION, time)?;
+        }
+        conn.flush()
+    });
+}
+
+/// Makes the output with this name the primary one, or none of them.
+///
+/// Returns its id, and the last request that counts for it: an answer to an earlier one may say something else.
+fn set_primary_output(
+    conn: &RustConnection,
+    root: X11Window,
+    name: Option<&str>,
+) -> Result<(u32, SequenceNumber), PrimaryOutputError> {
+    let current = conn.randr_get_output_primary(root)?;
+    let mut counts = current.sequence_number();
+    let current = current.reply()?.output;
+    let mut primary = x11rb::NONE;
+    if let Some(name) = name {
+        let resources = conn.randr_get_screen_resources_current(root)?.reply()?;
+        for output in resources.outputs {
+            let info = conn
+                .randr_get_output_info(output, resources.config_timestamp)?
+                .reply()?;
+            if info.name == name.as_bytes() {
+                primary = output;
+                break;
+            }
+        }
+        if primary == x11rb::NONE {
+            return Err(PrimaryOutputError::OutputUnknown);
+        }
+    }
+    if primary != current {
+        counts = conn.randr_set_output_primary(root, primary)?.sequence_number();
+        conn.flush()?;
+    }
+    Ok((primary, counts))
 }

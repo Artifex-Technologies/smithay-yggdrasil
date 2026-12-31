@@ -13,19 +13,18 @@ use std::{
 
 use x11rb::{
     connection::{Connection as _, SequenceNumber},
-    cookie::Cookie,
     errors::ConnectionError,
     protocol::{
         randr::{ConnectionExt as _, Crtc, Rotation},
-        xproto::{Atom, AtomEnum, ConnectionExt as _, GetPropertyReply, Window},
+        xproto::GetPropertyReply,
     },
-    rust_connection::RustConnection,
 };
 
+use super::connection::RustConnection;
 use crate::utils::{Client, Logical, Point, Rectangle, Size};
 
 /// Number of modes Xwayland emulates for one client at most (`XWL_CLIENT_MAX_EMULATED_MODES`)
-const MAX_EMULATED_MODES: u32 = 16;
+pub(super) const MAX_EMULATED_MODES: u32 = 16;
 
 /// Largest width and height of an X11 window
 const MAX_WINDOW_SIZE: u32 = i16::MAX as u32;
@@ -55,52 +54,16 @@ pub(super) struct Monitor {
 }
 
 impl EmulatedModes {
-    /// Requests the modes listed in `property` of a `window` of the client, for [`EmulatedModes::reply`].
-    pub(super) fn request(
-        conn: &RustConnection,
-        window: Window,
-        property: Atom,
-    ) -> Result<SequenceNumber, ConnectionError> {
-        let cookie = conn.get_property(
-            false,
-            window,
-            property,
-            AtomEnum::CARDINAL,
-            0,
-            4 * MAX_EMULATED_MODES,
-        )?;
-        let sequence = cookie.sequence_number();
-        // Dropping the cookie would discard the reply
-        std::mem::forget(cookie);
-        Ok(sequence)
-    }
-
-    /// Returns the modes of the reply to a request, and waits for it, if it did not arrive yet.
-    pub(super) fn reply(
-        conn: &RustConnection,
-        request: SequenceNumber,
-        monitors: &Monitors,
-    ) -> Result<EmulatedModes, ConnectionError> {
-        let reply = match Cookie::<_, GetPropertyReply>::new(conn, request).reply_unchecked() {
-            Ok(reply) => reply,
-            Err(ConnectionError::ParseError(_)) => None,
-            Err(err) => return Err(err),
-        };
-
-        let values = reply
-            .filter(|reply| reply.bytes_after == 0)
-            .and_then(|reply| Some(reply.value32()?.collect::<Vec<_>>()))
-            .unwrap_or_default();
-        if values.is_empty() {
-            return Ok(EmulatedModes::default());
-        }
-        Ok(EmulatedModes::parse(&values, &monitors.get(conn)?))
+    /// Returns what a reply for the property with the modes lists, for [`EmulatedModes::parse`].
+    pub(super) fn listed(reply: &GetPropertyReply) -> Option<Vec<u32>> {
+        let values = reply.value32().filter(|_| reply.bytes_after == 0)?;
+        Some(values.collect::<Vec<_>>()).filter(|values| !values.is_empty())
     }
 
     /// Parses position and size of every monitor with an emulated mode, in X11 pixels.
     ///
     /// Clients can set the property on their windows as well, so this ignores what Xwayland would not list.
-    fn parse(values: &[u32], monitors: &[Monitor]) -> EmulatedModes {
+    pub(super) fn parse(values: &[u32], monitors: &[Monitor]) -> EmulatedModes {
         let (rects, []) = values.as_chunks::<4>() else {
             return EmulatedModes::default();
         };
@@ -155,20 +118,37 @@ impl EmulatedModes {
 
 /// The monitors of the X11 screen, kept until they change
 #[derive(Debug, Default, Clone)]
-pub(super) struct Monitors(Arc<Mutex<Option<Vec<Monitor>>>>);
+pub(super) struct Monitors(Arc<Mutex<KnownMonitors>>);
+
+#[derive(Debug, Default)]
+struct KnownMonitors {
+    changes: u32,
+    monitors: Option<Vec<Monitor>>,
+}
 
 impl Monitors {
+    /// Waits for the X server, if they changed since the last call.
     pub(super) fn get(&self, conn: &RustConnection) -> Result<Vec<Monitor>, ConnectionError> {
-        let mut monitors = self.0.lock().unwrap();
-        if monitors.is_none() {
-            *monitors = Some(fetch_monitors(conn)?);
+        let changes = {
+            let known = self.0.lock().unwrap();
+            if let Some(monitors) = &known.monitors {
+                return Ok(monitors.clone());
+            }
+            known.changes
+        };
+        let monitors = fetch_monitors(conn)?;
+        let mut known = self.0.lock().unwrap();
+        if known.changes == changes {
+            known.monitors = Some(monitors.clone());
         }
-        Ok(monitors.clone().unwrap_or_default())
+        Ok(monitors)
     }
 
     /// They changed, so the next [`Monitors::get`] fetches them again.
     pub(super) fn changed(&self) {
-        *self.0.lock().unwrap() = None;
+        let mut known = self.0.lock().unwrap();
+        known.changes = known.changes.wrapping_add(1);
+        known.monitors = None;
     }
 }
 
@@ -218,8 +198,8 @@ pub(super) enum FrameConfigure {
 /// Follows the frame of a window through the ConfigureNotify events of it
 #[derive(Debug, Default)]
 pub(super) struct FrameConfigures {
-    // By their sequence number, as events have it. The server did not confirm them yet.
-    sent: VecDeque<(u16, FrameConfigure)>,
+    // By their sequence number. The server did not confirm them yet.
+    sent: VecDeque<(SequenceNumber, FrameConfigure)>,
     scaled: Option<Scaled>,
 }
 
@@ -240,19 +220,18 @@ impl FrameConfigures {
     /// Remembers a request to configure the frame.
     ///
     /// Not needed for a window, that is not scaled and was not before.
-    pub(super) fn sent(&mut self, sequence: u64, configure: FrameConfigure) {
-        self.sent.push_back((sequence as u16, configure));
+    pub(super) fn sent(&mut self, sequence: SequenceNumber, configure: FrameConfigure) {
+        self.sent.push_back((sequence, configure));
     }
 
     /// Returns the geometry to report for a ConfigureNotify event with this `geometry`, if any.
     pub(super) fn notified(
         &mut self,
-        sequence: u16,
+        sequence: SequenceNumber,
         geometry: Rectangle<i32, Logical>,
     ) -> Option<Rectangle<i32, Logical>> {
         while let Some(&(sent, configure)) = self.sent.front() {
-            // Sequence numbers wrap around, see `X11Wm::sequences_to_ignore`
-            if sequence.wrapping_sub(sent) > u16::MAX / 2 {
+            if sequence < sent {
                 break;
             }
             self.sent.pop_front();
@@ -370,44 +349,40 @@ mod tests {
             to: screen,
         };
 
-        // also with a sequence number that wraps around in between
-        for start in [100, u64::from(u16::MAX) - 21, u64::from(u16::MAX) * 3] {
-            let mut frame = FrameConfigures::default();
-            let at = |n: u64| (start + n) as u16;
+        let mut frame = FrameConfigures::default();
 
-            // not scaled yet
-            assert!(!frame.is_scaled() && !frame.is_pending());
-            assert_eq!(frame.notified(at(0), window), Some(window));
+        // not scaled yet
+        assert!(!frame.is_scaled() && !frame.is_pending());
+        assert_eq!(frame.notified(0, window), Some(window));
 
-            // two in a row, before the first event arrived
-            frame.sent(start + 10, FrameConfigure::Aside);
-            frame.sent(start + 11, FrameConfigure::Scaled(scaled(640, 400)));
-            frame.sent(start + 20, FrameConfigure::Aside);
-            frame.sent(start + 21, FrameConfigure::Scaled(scaled(800, 600)));
-            assert!(frame.is_scaled());
-            // of an earlier request
-            assert_eq!(frame.notified(at(5), window), Some(window));
-            assert_eq!(frame.notified(at(10), geometry(1, 0, 640, 400)), None);
-            assert_eq!(frame.scaled(), None);
-            assert_eq!(frame.notified(at(11), geometry(0, 0, 640, 400)), Some(screen));
-            assert_eq!(frame.scaled(), Some(scaled(640, 400)));
-            assert_eq!(frame.notified(at(20), geometry(1, 0, 640, 400)), None);
-            assert!(frame.is_pending());
-            assert_eq!(frame.notified(at(21), geometry(0, 0, 800, 600)), Some(screen));
-            assert!(!frame.is_pending());
-            assert_eq!(frame.scaled(), Some(scaled(800, 600)));
-            // raised
-            assert_eq!(frame.notified(at(25), geometry(0, 0, 800, 600)), Some(screen));
-            assert!(frame.is_scaled());
+        // two in a row, before the first event arrived
+        frame.sent(10, FrameConfigure::Aside);
+        frame.sent(11, FrameConfigure::Scaled(scaled(640, 400)));
+        frame.sent(20, FrameConfigure::Aside);
+        frame.sent(21, FrameConfigure::Scaled(scaled(800, 600)));
+        assert!(frame.is_scaled());
+        // of an earlier request
+        assert_eq!(frame.notified(5, window), Some(window));
+        assert_eq!(frame.notified(10, geometry(1, 0, 640, 400)), None);
+        assert_eq!(frame.scaled(), None);
+        assert_eq!(frame.notified(11, geometry(0, 0, 640, 400)), Some(screen));
+        assert_eq!(frame.scaled(), Some(scaled(640, 400)));
+        assert_eq!(frame.notified(20, geometry(1, 0, 640, 400)), None);
+        assert!(frame.is_pending());
+        assert_eq!(frame.notified(21, geometry(0, 0, 800, 600)), Some(screen));
+        assert!(!frame.is_pending());
+        assert_eq!(frame.scaled(), Some(scaled(800, 600)));
+        // raised
+        assert_eq!(frame.notified(25, geometry(0, 0, 800, 600)), Some(screen));
+        assert!(frame.is_scaled());
 
-            frame.sent(start + 30, FrameConfigure::Aside);
-            frame.sent(start + 31, FrameConfigure::Unscaled);
-            assert!(!frame.is_scaled());
-            assert_eq!(frame.notified(at(29), geometry(0, 0, 800, 600)), Some(screen));
-            assert_eq!(frame.notified(at(30), geometry(201, 0, 800, 600)), None);
-            assert_eq!(frame.notified(at(31), window), Some(window));
-            assert_eq!(frame.scaled(), None);
-            assert!(!frame.is_scaled() && !frame.is_pending());
-        }
+        frame.sent(30, FrameConfigure::Aside);
+        frame.sent(31, FrameConfigure::Unscaled);
+        assert!(!frame.is_scaled());
+        assert_eq!(frame.notified(29, geometry(0, 0, 800, 600)), Some(screen));
+        assert_eq!(frame.notified(30, geometry(201, 0, 800, 600)), None);
+        assert_eq!(frame.notified(31, window), Some(window));
+        assert_eq!(frame.scaled(), None);
+        assert!(!frame.is_scaled() && !frame.is_pending());
     }
 }

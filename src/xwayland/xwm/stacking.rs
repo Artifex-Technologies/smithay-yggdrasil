@@ -93,10 +93,8 @@ impl StackingOrder {
     }
 
     /// The X server handled the request with this sequence number.
-    pub(super) fn handled(&mut self, seqno: u16) {
-        // Sequence numbers wrap around, see `handle_event` of the window manager
-        let done = |request: &mut Request| seqno.wrapping_sub(request.sequence as u16) <= u16::MAX / 2;
-        if let Some(request) = self.requested.take_if(done) {
+    pub(super) fn handled(&mut self, sequence: SequenceNumber) {
+        if let Some(request) = self.requested.take_if(|request| request.sequence <= sequence) {
             self.passed_over = request.passed_over;
         }
     }
@@ -481,14 +479,14 @@ mod tests {
         assert!(!stacking.may_be_above(11, 12));
         assert!(stacking.may_pass_over(13) && !stacking.may_pass_over(10));
 
-        // events from before the request, also from before the sequence numbers wrapped around
-        stacking.handled(0xfffe);
-        stacking.handled(2);
+        // events from before the request, also from long before
+        stacking.handled(0x7000);
+        stacking.handled(0x1_0002);
         assert!(stacking.requested.is_some());
         for event in [restack(13, x11rb::NONE), restack(10, 12)] {
             stacking.handle_event(ROOT, &Event::ConfigureNotify(event));
         }
-        stacking.handled(4);
+        stacking.handled(0x1_0004);
         assert!(stacking.requested.is_none());
         assert!(!stacking.may_be_above(13, 12) && !stacking.may_be_above(13, 10));
         assert!(stacking.may_be_above(10, 11) && !stacking.may_be_above(11, 10));

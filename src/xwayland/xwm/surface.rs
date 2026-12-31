@@ -38,7 +38,7 @@ use std::{
     borrow::Cow,
     collections::HashSet,
     sync::{
-        Arc, Mutex, MutexGuard, Weak,
+        Arc, Mutex, Weak,
         atomic::{AtomicBool, Ordering},
     },
     time::Duration,
@@ -56,17 +56,19 @@ use x11rb::{
         sync::{Alarm, ConnectionExt as _, Counter, CreateAlarmAux, Int64, TESTTYPE, VALUETYPE},
         xproto::{
             Atom, AtomEnum, ClientMessageEvent, ConfigureWindowAux, ConnectionExt as _, EventMask,
-            InputFocus, PropMode, Window as X11Window,
+            GetPropertyReply, InputFocus, PropMode, Window as X11Window,
         },
     },
-    rust_connection::{ConnectionError, RustConnection},
+    rust_connection::ConnectionError,
     wrapper::ConnectionExt,
     x11_utils::X11Error,
 };
 
 use super::{
     X11Wm, XwmId,
+    connection::{RustConnection, ask, no_answer},
     emulation::{EmulatedModes, FrameConfigure, FrameConfigures, Monitor, Monitors, Scaled},
+    events::{PickedModes, Properties, SyncRequestCounter, fetch_modes},
     send_configure_notify,
 };
 
@@ -123,12 +125,6 @@ const SYNC_REQUEST_INCREMENT: i64 = 240;
 // How long the event for another emulated RandR mode may take once Xwayland stopped to scale a window
 const MODES_EVENT_TIMEOUT: Duration = Duration::from_millis(100);
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum SyncRequestCounter {
-    Basic(Counter),
-    Extended(Counter),
-}
-
 #[derive(Debug, thiserror::Error)]
 enum SyncRequestError {
     #[error("sync request protocol not supported")]
@@ -154,8 +150,10 @@ pub(crate) struct SharedSurfaceState {
 
     // The RandR modes Xwayland emulates for the client of this window.
     emulated_modes: EmulatedModes,
-    // The request for them that is under way.
-    pub(super) emulated_modes_request: Option<SequenceNumber>,
+    // The request they were asked with.
+    emulated_modes_asked: SequenceNumber,
+    // Whether the client picked others, which are being fetched.
+    emulated_modes_pending: bool,
     // Size the X11 window was last configured with, which may be the one of an emulated mode.
     configured_size: Option<Size<i32, Client>>,
     pub(super) frame_configures: FrameConfigures,
@@ -195,7 +193,6 @@ pub(crate) struct SharedSurfaceState {
     pub(crate) opacity: Option<u32>,
     space_assignment: Option<SpaceAssignment>,
     opaque_region: Option<RegionAttributes>,
-    opaque_region_dirty: bool,
     frame_extents: FrameExtents<i32, Physical>,
     pending_enter: Option<(
         Box<dyn std::any::Any + Send + 'static>,
@@ -235,15 +232,6 @@ impl Drop for SharedSurfaceState {
             if let Some(hook_id) = self.deferred_sync_hook_id.take() {
                 compositor::remove_pre_commit_hook(wl_surface, &hook_id);
             }
-        }
-    }
-}
-
-impl From<ReplyError> for SyncRequestError {
-    fn from(value: ReplyError) -> Self {
-        match value {
-            ReplyError::X11Error(err) => err.into(),
-            ReplyError::ConnectionError(err) => err.into(),
         }
     }
 }
@@ -353,7 +341,7 @@ impl X11Surface {
     /// - `atoms` Atoms struct as defined by the [xwm module](super).
     /// - `geometry` Initial geometry of the window
     #[allow(clippy::too_many_arguments)]
-    pub fn new(
+    pub(super) fn new(
         xwm: Option<&X11Wm>,
         window: u32,
         override_redirect: bool,
@@ -391,7 +379,8 @@ impl X11Surface {
                 last_configure: geometry,
                 override_redirect,
                 emulated_modes: EmulatedModes::default(),
-                emulated_modes_request: None,
+                emulated_modes_asked: 0,
+                emulated_modes_pending: false,
                 configured_size: None,
                 frame_configures: FrameConfigures::default(),
                 title: String::from(""),
@@ -409,7 +398,6 @@ impl X11Surface {
                 opacity: None,
                 space_assignment: None,
                 opaque_region: None,
-                opaque_region_dirty: true,
                 frame_extents: Default::default(),
                 pending_enter: None,
                 pending_ping_timestamp: None,
@@ -471,7 +459,9 @@ impl X11Surface {
                     // new window while it maps the frame. Read them now, not with the PropertyNotify,
                     // so that the first configure already has the right size.
                     drop(state);
-                    self.update_emulated_modes(self.fetch_emulated_modes(&conn)?)?;
+                    if let Some(modes) = self.fetch_emulated_modes(&conn) {
+                        self.update_emulated_modes(modes)?;
+                    }
                 }
             }
         }
@@ -530,12 +520,14 @@ impl X11Surface {
         let rect = rect.into();
         if let Some(conn) = self.conn.upgrade() {
             let logical_rect = rect.unwrap_or(state.last_configure);
-            if state.emulated_modes_request.is_some()
-                && state.net_state.contains(&self.atoms._NET_WM_STATE_FULLSCREEN)
+            if state.emulated_modes_pending && state.net_state.contains(&self.atoms._NET_WM_STATE_FULLSCREEN)
             {
                 // The client picked another mode just before. So do not tell it a size for the old one first.
-                state.emulated_modes = self.fetch_emulated_modes(&conn)?;
-                state.emulated_modes_request = None;
+                if let Some(picked) = self.fetch_emulated_modes(&conn) {
+                    state.emulated_modes = picked.modes;
+                    state.emulated_modes_asked = picked.asked;
+                    state.emulated_modes_pending = false;
+                }
             }
             let (rect, scaled) = self.client_geometry(state, logical_rect);
             let aux = ConfigureWindowAux::default()
@@ -808,53 +800,50 @@ impl X11Surface {
         }
     }
 
-    /// Creates a sync alarm for the specified counter.
+    /// Creates a sync alarm for the specified counter, which has this value.
     ///
     /// This causes the X server to send us an X event every time the client increments the
     /// counter by at least +1.
-    fn init_sync_alarm(&self, state: &mut MutexGuard<'_, SharedSurfaceState>) -> Result<(), ReplyOrIdError> {
-        if let Some(counter) = &state.sync_counter {
-            if state.sync_alarm.is_none() {
-                let conn = self.conn.upgrade().ok_or(ConnectionError::UnknownError)?;
-
-                let (counter, is_extended) = match counter {
-                    SyncRequestCounter::Basic(counter) => (*counter, false),
-                    SyncRequestCounter::Extended(counter) => (*counter, true),
-                };
-
-                if is_extended {
-                    state.counter_value = conn
-                        .sync_query_counter(counter)?
-                        .reply_unchecked()?
-                        .ok_or(ConnectionError::UnknownError)?
-                        .counter_value;
-                } else {
-                    state.counter_value = Int64 { hi: 0, lo: 0 };
-                    conn.sync_set_counter(counter, state.counter_value)?;
-                }
-
-                state.next_counter_value = state.counter_value;
-
-                let aux = CreateAlarmAux::new()
-                    .counter(counter)
-                    .delta(value_to_xsync(1))
-                    .value_type(VALUETYPE::RELATIVE)
-                    .value(value_to_xsync(1))
-                    .test_type(TESTTYPE::POSITIVE_COMPARISON)
-                    .events(1);
-                let alarm = conn.generate_id()?;
-                conn.sync_create_alarm(alarm, &aux)?.check()?;
-                state.sync_alarm = Some(alarm);
-            }
-        } else {
-            self.destroy_sync_alarm(state);
+    fn init_sync_alarm(
+        &self,
+        state: &mut SharedSurfaceState,
+        counter: SyncRequestCounter,
+        value: Int64,
+    ) -> Result<(), ReplyOrIdError> {
+        if state.sync_alarm.is_some() {
+            return Ok(());
         }
+        let conn = self.conn.upgrade().ok_or(ConnectionError::UnknownError)?;
 
+        let counter = match counter {
+            SyncRequestCounter::Basic(counter) => {
+                state.counter_value = Int64 { hi: 0, lo: 0 };
+                conn.sync_set_counter(counter, state.counter_value)?;
+                counter
+            }
+            SyncRequestCounter::Extended(counter) => {
+                state.counter_value = value;
+                counter
+            }
+        };
+        state.next_counter_value = state.counter_value;
+
+        let aux = CreateAlarmAux::new()
+            .counter(counter)
+            .delta(value_to_xsync(1))
+            .value_type(VALUETYPE::RELATIVE)
+            .value(value_to_xsync(1))
+            .test_type(TESTTYPE::POSITIVE_COMPARISON)
+            .events(1);
+        let alarm = conn.generate_id()?;
+        conn.sync_create_alarm(alarm, &aux)?;
+        conn.flush()?;
+        state.sync_alarm = Some(alarm);
         Ok(())
     }
 
     /// Destroys the counter sync alarm and finishes any in-flight sync.
-    fn destroy_sync_alarm(&self, state: &mut MutexGuard<'_, SharedSurfaceState>) {
+    fn destroy_sync_alarm(&self, state: &mut SharedSurfaceState) {
         if let Some(sync_alarm) = state.sync_alarm.take() {
             if let Some(conn) = self.conn.upgrade() {
                 let _ = conn.sync_destroy_alarm(sync_alarm);
@@ -896,12 +885,12 @@ impl X11Surface {
 
         if let Some(conn) = self.conn.upgrade() {
             if let Some(servertime_counter) = self.servertime_counter {
-                let now = xsync_value(
-                    conn.sync_query_counter(servertime_counter)?
-                        .reply_unchecked()?
-                        .ok_or(SyncRequestError::NotSupported)?
-                        .counter_value,
-                ) as u64;
+                let now = ask(&conn, move |conn| {
+                    conn.sync_query_counter(servertime_counter)?.reply_unchecked()
+                });
+                // Without an answer the window is configured without a sync request
+                let now = now.transpose()?.flatten().ok_or(SyncRequestError::NotSupported)?;
+                let now = xsync_value(now.counter_value) as u64;
                 // The SERVERTIME counter is an unsigned 64-bit millisecond value.
                 let timeout = value_to_xsync(now.wrapping_add(timeout.as_millis() as u64) as i64);
 
@@ -914,7 +903,7 @@ impl X11Surface {
                     .test_type(TESTTYPE::POSITIVE_COMPARISON)
                     .delta(value_to_xsync(0))
                     .events(1);
-                conn.sync_create_alarm(alarm, &aux)?.check()?;
+                conn.sync_create_alarm(alarm, &aux)?;
                 conn.flush()?;
 
                 state.sync_timeout_alarm = Some(alarm);
@@ -1055,31 +1044,10 @@ impl X11Surface {
     ) {
         let hook_id = {
             let state = Arc::downgrade(&self.state);
-            let conn = self.conn.clone();
-            let window = self.window;
-            let property_atom = self.atoms._NET_WM_OPAQUE_REGION;
-            let client_scale = self.client_scale.clone();
 
             compositor::add_pre_commit_hook::<D, _>(wl_surface, move |_, _, wl_surface| {
                 if let Some(state) = state.upgrade() {
-                    let update_opaque_region_if_needed = || {
-                        if state.lock().unwrap().opaque_region_dirty {
-                            if let Some(conn) = conn.upgrade() {
-                                if let Ok(opaque_region) =
-                                    fetch_opaque_regions(&conn, window, property_atom, client_scale.as_ref())
-                                {
-                                    let mut state = state.lock().unwrap();
-                                    state.opaque_region = opaque_region;
-                                    state.opaque_region_dirty = false;
-                                    return Some(state.opaque_region.clone());
-                                }
-                            }
-                        }
-                        None
-                    };
-
-                    let opaque_region = update_opaque_region_if_needed()
-                        .unwrap_or_else(|| state.lock().unwrap().opaque_region.clone());
+                    let opaque_region = state.lock().unwrap().opaque_region.clone();
 
                     compositor::with_states(wl_surface, |states| {
                         let mut guard = states.cached_state.get::<SurfaceAttributes>();
@@ -1173,7 +1141,7 @@ impl X11Surface {
                     && destroyed.is_some_and(|time| time.elapsed() < MODES_EVENT_TIMEOUT)
             })
         };
-        state.emulated_modes_request.is_some()
+        state.emulated_modes_pending
             || state.frame_configures.is_pending()
             || state.frame_configures.scaled().is_some() && state.wl_surface.as_ref().is_some_and(stopped)
     }
@@ -1726,229 +1694,183 @@ impl X11Surface {
         }
     }
 
-    pub(super) fn update_properties(&self) -> Result<(), ConnectionError> {
-        self.update_title()?;
-        self.update_class()?;
-        self.update_protocols()?;
-        self.update_hints()?;
-        self.update_normal_hints()?;
-        self.update_transient_for()?;
-        // NET_WM_STATE is managed by the WM, we don't need to update it unless explicitly asked to
-        self.update_net_window_type()?;
-        self.update_motif_hints()?;
-        self.update_startup_id()?;
-        self.update_pid()?;
-        self.update_opacity()?;
-        if let Some(conn) = self.conn.upgrade() {
-            let mut state = self.state.lock().unwrap();
-            state.opaque_region = fetch_opaque_regions(
-                &conn,
-                self.window,
-                self.atoms._NET_WM_OPAQUE_REGION,
-                self.client_scale.as_ref(),
-            )?;
-            state.opaque_region_dirty = false;
-        }
-        self.update_toolkit_frame_extents()?;
-        Ok(())
+    /// Takes all properties of a new window.
+    pub(super) fn update_properties(&self, properties: &Properties) {
+        self.update_title(properties);
+        self.update_class(properties);
+        self.update_protocols(properties);
+        self.update_hints(properties);
+        self.update_normal_hints(properties);
+        self.update_transient_for(properties);
+        self.update_net_window_type(properties);
+        self.update_motif_hints(properties);
+        self.update_startup_id(properties);
+        self.update_pid(properties);
+        self.update_opacity(properties);
+        self.update_opaque_region(properties);
+        self.update_toolkit_frame_extents(properties);
     }
 
-    pub(super) fn update_property(&self, atom: Atom) -> Result<Option<WmWindowProperty>, X11SurfaceError> {
+    /// Takes the new value of a property.
+    pub(super) fn update_property(&self, atom: Atom, properties: &Properties) {
         match atom {
-            atom if atom == self.atoms._NET_WM_NAME || atom == AtomEnum::WM_NAME.into() => {
-                self.update_title()?;
-                Ok(Some(WmWindowProperty::Title))
-            }
-            atom if atom == AtomEnum::WM_CLASS.into() => {
-                self.update_class()?;
-                Ok(Some(WmWindowProperty::Class))
-            }
-            atom if atom == self.atoms.WM_PROTOCOLS => {
-                self.update_protocols()?;
-                Ok(Some(WmWindowProperty::Protocols))
-            }
-            atom if atom == self.atoms.WM_HINTS => {
-                self.update_hints()?;
-                Ok(Some(WmWindowProperty::Hints))
-            }
-            atom if atom == AtomEnum::WM_NORMAL_HINTS.into() => {
-                self.update_normal_hints()?;
-                Ok(Some(WmWindowProperty::NormalHints))
-            }
-            atom if atom == AtomEnum::WM_TRANSIENT_FOR.into() => {
-                self.update_transient_for()?;
-                Ok(Some(WmWindowProperty::TransientFor))
-            }
-            atom if atom == self.atoms._NET_WM_WINDOW_TYPE => {
-                self.update_net_window_type()?;
-                Ok(Some(WmWindowProperty::WindowType))
-            }
-            atom if atom == self.atoms._MOTIF_WM_HINTS => {
-                self.update_motif_hints()?;
-                Ok(Some(WmWindowProperty::MotifHints))
-            }
-            atom if atom == self.atoms._NET_STARTUP_ID => {
-                self.update_startup_id()?;
-                Ok(Some(WmWindowProperty::StartupId))
-            }
-            atom if atom == self.atoms._NET_WM_PID => {
-                self.update_pid()?;
-                Ok(Some(WmWindowProperty::Pid))
-            }
-            atom if atom == self.atoms._NET_WM_WINDOW_OPACITY => {
-                self.update_opacity()?;
-                Ok(Some(WmWindowProperty::Opacity))
-            }
-            atom if atom == self.atoms._NET_WM_OPAQUE_REGION => {
-                let mut state = self.state.lock().unwrap();
-                state.opaque_region = None;
-                state.opaque_region_dirty = true;
-                Ok(None)
-            }
-            atom if atom == self.atoms._GTK_FRAME_EXTENTS => {
-                self.update_toolkit_frame_extents()?;
-                Ok(Some(WmWindowProperty::FrameExtents))
-            }
-
-            _ => Ok(Some(WmWindowProperty::Other(atom))),
+            // They are read together: a change of the protocols may be known with this one
+            atom if atom == self.atoms._NET_WM_SYNC_REQUEST_COUNTER => self.update_protocols(properties),
+            atom if atom == self.atoms._NET_WM_OPAQUE_REGION => self.update_opaque_region(properties),
+            atom => match self.window_property(atom) {
+                Some(WmWindowProperty::Title) => self.update_title(properties),
+                Some(WmWindowProperty::Class) => self.update_class(properties),
+                Some(WmWindowProperty::Protocols) => self.update_protocols(properties),
+                Some(WmWindowProperty::Hints) => self.update_hints(properties),
+                Some(WmWindowProperty::NormalHints) => self.update_normal_hints(properties),
+                Some(WmWindowProperty::TransientFor) => self.update_transient_for(properties),
+                Some(WmWindowProperty::WindowType) => self.update_net_window_type(properties),
+                Some(WmWindowProperty::MotifHints) => self.update_motif_hints(properties),
+                Some(WmWindowProperty::StartupId) => self.update_startup_id(properties),
+                Some(WmWindowProperty::Pid) => self.update_pid(properties),
+                Some(WmWindowProperty::Opacity) => self.update_opacity(properties),
+                Some(WmWindowProperty::FrameExtents) => self.update_toolkit_frame_extents(properties),
+                Some(WmWindowProperty::Other(_)) | None => {}
+            },
         }
     }
 
-    fn update_class(&self) -> Result<(), ConnectionError> {
-        let conn = self.conn.upgrade().ok_or(ConnectionError::UnknownError)?;
-        let (class, instance) = match WmClass::get(&*conn, self.window)?.reply_unchecked() {
-            Ok(Some(wm_class)) => (
-                WINDOWS_1252.decode(wm_class.class()).0.to_string(),
-                WINDOWS_1252.decode(wm_class.instance()).0.to_string(),
-            ),
-            Ok(None) | Err(ConnectionError::ParseError(_)) => (Default::default(), Default::default()), // Getting the property failed
-            Err(err) => return Err(err),
-        };
+    /// Forgets what a property said that changed, until its new value is there.
+    pub(super) fn outdate_property(&self, atom: Atom) {
+        let mut state = self.state.lock().unwrap();
+        if atom == self.atoms._NET_WM_OPAQUE_REGION {
+            // Without one the window counts as translucent, which is never wrong: what is behind it is only drawn
+            // for nothing. If the client draws the window before the answer is here, that is so until it draws again.
+            state.opaque_region = None;
+        } else if atom == self.atoms._XWAYLAND_RANDR_EMU_MONITOR_RECTS {
+            state.emulated_modes_pending = true;
+        }
+    }
+
+    /// The property the compositor is told about, when the one with this atom changes
+    pub(super) fn window_property(&self, atom: Atom) -> Option<WmWindowProperty> {
+        Some(match atom {
+            atom if atom == self.atoms._NET_WM_NAME || atom == AtomEnum::WM_NAME.into() => {
+                WmWindowProperty::Title
+            }
+            atom if atom == AtomEnum::WM_CLASS.into() => WmWindowProperty::Class,
+            atom if atom == self.atoms.WM_PROTOCOLS => WmWindowProperty::Protocols,
+            atom if atom == self.atoms.WM_HINTS => WmWindowProperty::Hints,
+            atom if atom == AtomEnum::WM_NORMAL_HINTS.into() => WmWindowProperty::NormalHints,
+            atom if atom == AtomEnum::WM_TRANSIENT_FOR.into() => WmWindowProperty::TransientFor,
+            atom if atom == self.atoms._NET_WM_WINDOW_TYPE => WmWindowProperty::WindowType,
+            atom if atom == self.atoms._MOTIF_WM_HINTS => WmWindowProperty::MotifHints,
+            atom if atom == self.atoms._NET_STARTUP_ID => WmWindowProperty::StartupId,
+            atom if atom == self.atoms._NET_WM_PID => WmWindowProperty::Pid,
+            atom if atom == self.atoms._NET_WM_WINDOW_OPACITY => WmWindowProperty::Opacity,
+            atom if atom == self.atoms._GTK_FRAME_EXTENTS => WmWindowProperty::FrameExtents,
+            atom if atom == self.atoms._NET_WM_OPAQUE_REGION
+                || atom == self.atoms._XWAYLAND_RANDR_EMU_MONITOR_RECTS =>
+            {
+                return None;
+            }
+            _ => WmWindowProperty::Other(atom),
+        })
+    }
+
+    fn update_class(&self, properties: &Properties) {
+        let class = properties
+            .get(AtomEnum::WM_CLASS)
+            .and_then(|reply| WmClass::from_reply(reply.clone()).ok().flatten());
+        let (class, instance) = class
+            .map(|class| {
+                (
+                    WINDOWS_1252.decode(class.class()).0.to_string(),
+                    WINDOWS_1252.decode(class.instance()).0.to_string(),
+                )
+            })
+            .unwrap_or_default();
 
         let mut state = self.state.lock().unwrap();
         state.class = class;
         state.instance = instance;
-
-        Ok(())
     }
 
-    fn update_hints(&self) -> Result<(), ConnectionError> {
-        let conn = self.conn.upgrade().ok_or(ConnectionError::UnknownError)?;
+    pub(super) fn update_hints(&self, properties: &Properties) {
+        self.state.lock().unwrap().hints = properties
+            .get(AtomEnum::WM_HINTS)
+            .and_then(|reply| WmHints::from_reply(reply).ok().flatten());
+    }
+
+    fn update_normal_hints(&self, properties: &Properties) {
+        self.state.lock().unwrap().normal_hints = properties
+            .get(AtomEnum::WM_NORMAL_HINTS)
+            .and_then(|reply| WmSizeHints::from_reply(reply).ok().flatten());
+    }
+
+    fn update_motif_hints(&self, properties: &Properties) {
+        let hints = properties
+            .get(self.atoms._MOTIF_WM_HINTS)
+            .and_then(|reply| MwmHints::parse(&reply.value32()?.collect::<Vec<_>>()));
+        if let Some(hints) = hints {
+            self.state.lock().unwrap().motif_hints = hints;
+        }
+    }
+
+    fn update_startup_id(&self, properties: &Properties) {
+        if let Some(startup_id) = self.property_string(properties, self.atoms._NET_STARTUP_ID) {
+            self.state.lock().unwrap().startup_id = Some(startup_id);
+        }
+    }
+
+    fn update_pid(&self, properties: &Properties) {
+        if let Some(pid) = property_u32(properties, self.atoms._NET_WM_PID) {
+            self.state.lock().unwrap().pid = Some(pid);
+        }
+    }
+
+    fn update_opacity(&self, properties: &Properties) {
+        if let Some(opacity) = property_u32(properties, self.atoms._NET_WM_WINDOW_OPACITY) {
+            self.state.lock().unwrap().opacity = Some(opacity);
+        }
+    }
+
+    fn update_opaque_region(&self, properties: &Properties) {
+        let client_scale = self.client_scale();
+        let region = properties
+            .get(self.atoms._NET_WM_OPAQUE_REGION)
+            .and_then(|reply| opaque_region(reply, client_scale));
+        self.state.lock().unwrap().opaque_region = region;
+    }
+
+    fn update_toolkit_frame_extents(&self, properties: &Properties) {
+        let frame_extents = properties.get(self.atoms._GTK_FRAME_EXTENTS).and_then(|reply| {
+            let mut values = reply.value32()?;
+            // The frame lies inside the window, and an X window is at most u16::MAX pixels
+            // wide or high. Larger values are clamped, so that geometry() and the arithmetic
+            // compositors do with the extents cannot overflow.
+            Some(FrameExtents::new(
+                (values.next()? as i32).clamp(0, u16::MAX.into()),
+                (values.next()? as i32).clamp(0, u16::MAX.into()),
+                (values.next()? as i32).clamp(0, u16::MAX.into()),
+                (values.next()? as i32).clamp(0, u16::MAX.into()),
+            ))
+        });
+        self.state.lock().unwrap().frame_extents = frame_extents.unwrap_or_default();
+    }
+
+    /// Fetches the emulated RandR modes, unless the X server does not answer.
+    fn fetch_emulated_modes(&self, conn: &Arc<RustConnection>) -> Option<PickedModes> {
+        let (atoms, window, monitors) = (self.atoms, self.window, self.monitors.clone());
+        ask(conn, move |conn| fetch_modes(conn, &atoms, window, &monitors))?.ok()
+    }
+
+    /// Takes the emulated RandR modes, unless newer ones are there already.
+    pub(super) fn update_emulated_modes(&self, picked: PickedModes) -> Result<(), X11SurfaceError> {
         let mut state = self.state.lock().unwrap();
-        state.hints = match WmHints::get(&*conn, self.window)?.reply_unchecked() {
-            Ok(hints) => hints,
-            Err(ConnectionError::ParseError(_)) => None,
-            Err(err) => return Err(err),
-        };
-        Ok(())
-    }
-
-    fn update_normal_hints(&self) -> Result<(), ConnectionError> {
-        let conn = self.conn.upgrade().ok_or(ConnectionError::UnknownError)?;
-        let mut state = self.state.lock().unwrap();
-        state.normal_hints = match WmSizeHints::get_normal_hints(&*conn, self.window)?.reply_unchecked() {
-            Ok(hints) => hints,
-            Err(ConnectionError::ParseError(_)) => None,
-            Err(err) => return Err(err),
-        };
-        Ok(())
-    }
-
-    fn update_motif_hints(&self) -> Result<(), ConnectionError> {
-        let conn = self.conn.upgrade().ok_or(ConnectionError::UnknownError)?;
-        let Some(hints) = (match conn
-            .get_property(
-                false,
-                self.window,
-                self.atoms._MOTIF_WM_HINTS,
-                AtomEnum::ANY,
-                0,
-                2048,
-            )?
-            .reply_unchecked()
-        {
-            Ok(Some(reply)) => reply.value32().map(|vals| vals.collect::<Vec<_>>()),
-            Ok(None) | Err(ConnectionError::ParseError(_)) => return Ok(()),
-            Err(err) => return Err(err),
-        }) else {
+        state.emulated_modes_pending = false;
+        if picked.asked < state.emulated_modes_asked {
             return Ok(());
-        };
-
-        if let Some(hints) = MwmHints::parse(&hints) {
-            let mut state = self.state.lock().unwrap();
-            state.motif_hints = hints;
         }
-        Ok(())
-    }
-
-    fn update_startup_id(&self) -> Result<(), ConnectionError> {
-        if let Some(startup_id) = self.read_window_property_string(self.atoms._NET_STARTUP_ID)? {
-            let mut state = self.state.lock().unwrap();
-            state.startup_id = Some(startup_id);
-        }
-        Ok(())
-    }
-
-    fn update_pid(&self) -> Result<(), ConnectionError> {
-        if let Some(pid) = self.read_window_property_u32(self.atoms._NET_WM_PID)? {
-            let mut state = self.state.lock().unwrap();
-            state.pid = Some(pid);
-        }
-        Ok(())
-    }
-
-    fn update_opacity(&self) -> Result<(), ConnectionError> {
-        if let Some(opacity) = self.read_window_property_u32(self.atoms._NET_WM_WINDOW_OPACITY)? {
-            let mut state = self.state.lock().unwrap();
-            state.opacity = Some(opacity);
-        }
-        Ok(())
-    }
-
-    fn fetch_gtk_frame_extents(&self) -> Result<Option<FrameExtents<i32, Physical>>, ConnectionError> {
-        let conn = self.conn.upgrade().ok_or(ConnectionError::UnknownError)?;
-        conn.get_property(
-            false,
-            self.window,
-            self.atoms._GTK_FRAME_EXTENTS,
-            AtomEnum::CARDINAL,
-            0,
-            4,
-        )?
-        .reply_unchecked()
-        .map(|reply| {
-            reply.and_then(|reply| {
-                reply.value32().and_then(|mut values| {
-                    // The frame lies inside the window, and an X window is at most u16::MAX pixels
-                    // wide or high. Larger values are clamped, so that geometry() and the arithmetic
-                    // compositors do with the extents cannot overflow.
-                    Some(FrameExtents::new(
-                        (values.next()? as i32).clamp(0, u16::MAX.into()),
-                        (values.next()? as i32).clamp(0, u16::MAX.into()),
-                        (values.next()? as i32).clamp(0, u16::MAX.into()),
-                        (values.next()? as i32).clamp(0, u16::MAX.into()),
-                    ))
-                })
-            })
-        })
-    }
-
-    fn update_toolkit_frame_extents(&self) -> Result<(), ConnectionError> {
-        let frame_extents = self.fetch_gtk_frame_extents()?.unwrap_or_default();
-        self.state.lock().unwrap().frame_extents = frame_extents;
-        Ok(())
-    }
-
-    /// Fetches the emulated RandR modes, and waits for them.
-    fn fetch_emulated_modes(&self, conn: &RustConnection) -> Result<EmulatedModes, ConnectionError> {
-        let property = self.atoms._XWAYLAND_RANDR_EMU_MONITOR_RECTS;
-        let request = EmulatedModes::request(conn, self.window, property)?;
-        EmulatedModes::reply(conn, request, &self.monitors)
-    }
-
-    pub(super) fn update_emulated_modes(&self, modes: EmulatedModes) -> Result<(), X11SurfaceError> {
-        if self.state.lock().unwrap().emulated_modes != modes {
-            self.set_emulated_modes(modes)?;
+        state.emulated_modes_asked = picked.asked;
+        if state.emulated_modes != picked.modes {
+            drop(state);
+            self.set_emulated_modes(picked.modes)?;
         }
         Ok(())
     }
@@ -1961,10 +1883,6 @@ impl X11Surface {
             self.set_emulated_modes(modes)?;
         }
         Ok(())
-    }
-
-    pub(super) fn has_emulated_modes(&self) -> bool {
-        !self.state.lock().unwrap().emulated_modes.is_empty()
     }
 
     /// Sets the emulated RandR modes and configures the window again, if it is scaled or changes its size
@@ -1987,14 +1905,13 @@ impl X11Surface {
         Ok(())
     }
 
-    pub(super) fn update_net_wm_desktop(&self) -> Result<(), ConnectionError> {
-        let space_assignment = match self.read_window_property_u32(self.atoms._NET_WM_DESKTOP)? {
+    pub(super) fn update_net_wm_desktop(&self, properties: &Properties) {
+        let space_assignment = match property_u32(properties, self.atoms._NET_WM_DESKTOP) {
             Some(SPACE_ASSIGNMENT_ALL) => Some(SpaceAssignment::All),
             Some(val) => Some(SpaceAssignment::Single(val)),
             None => None,
         };
         self.state.lock().unwrap().space_assignment = space_assignment;
-        Ok(())
     }
 
     /// Returns the logical pixel widths of the surface's frame
@@ -2015,193 +1932,72 @@ impl X11Surface {
             .to_i32_round()
     }
 
-    fn update_protocols(&self) -> Result<(), ConnectionError> {
-        let conn = self.conn.upgrade().ok_or(ConnectionError::UnknownError)?;
-        let Some(protocols) = (match conn
-            .get_property(
-                false,
-                self.window,
-                self.atoms.WM_PROTOCOLS,
-                AtomEnum::ATOM,
-                0,
-                2048,
-            )?
-            .reply_unchecked()
-        {
-            Ok(Some(reply)) => reply.value32().map(|vals| vals.collect::<Vec<_>>()),
-            Ok(None) | Err(ConnectionError::ParseError(_)) => return Ok(()),
-            Err(err) => return Err(err),
-        }) else {
-            return Ok(());
-        };
-
-        let mut state = self.state.lock().unwrap();
-        state.protocols = protocols
-            .into_iter()
-            .filter_map(|atom| match atom {
-                x if x == self.atoms.WM_TAKE_FOCUS => Some(WMProtocol::TakeFocus),
-                x if x == self.atoms.WM_DELETE_WINDOW => Some(WMProtocol::DeleteWindow),
-                x if x == self.atoms._NET_WM_PING => Some(WMProtocol::NetWmPing),
-                x if x == self.atoms._NET_WM_SYNC_REQUEST => Some(WMProtocol::NetWmSyncRequest),
-                _ => None,
-            })
-            .collect::<Vec<_>>();
-
-        drop(state);
-        self.init_net_wm_sync_request()?;
-
-        Ok(())
+    fn update_protocols(&self, properties: &Properties) {
+        let protocols = properties
+            .get(self.atoms.WM_PROTOCOLS)
+            .and_then(|reply| reply.value32());
+        if let Some(protocols) = protocols {
+            self.state.lock().unwrap().protocols = protocols
+                .filter_map(|atom| match atom {
+                    x if x == self.atoms.WM_TAKE_FOCUS => Some(WMProtocol::TakeFocus),
+                    x if x == self.atoms.WM_DELETE_WINDOW => Some(WMProtocol::DeleteWindow),
+                    x if x == self.atoms._NET_WM_PING => Some(WMProtocol::NetWmPing),
+                    x if x == self.atoms._NET_WM_SYNC_REQUEST => Some(WMProtocol::NetWmSyncRequest),
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+        }
+        self.update_sync_counter(properties);
     }
 
-    pub(super) fn init_net_wm_sync_request(&self) -> Result<(), ConnectionError> {
+    fn update_sync_counter(&self, properties: &Properties) {
         let mut state = self.state.lock().unwrap();
-        if state.protocols.contains(&WMProtocol::NetWmSyncRequest) {
-            let conn = self.conn.upgrade().ok_or(ConnectionError::UnknownError)?;
-            let counters_reply = conn
-                .get_property(
-                    false,
-                    self.window,
-                    self.atoms._NET_WM_SYNC_REQUEST_COUNTER,
-                    AtomEnum::CARDINAL,
-                    0,
-                    2,
-                )?
-                .reply_unchecked()?;
-
-            let counter = counters_reply.and_then(|reply| {
-                reply
-                    .value32()
-                    .and_then(|mut values| match (values.next(), values.next()) {
-                        (_, Some(extended)) => Some(SyncRequestCounter::Extended(extended)),
-                        (Some(basic), _) => Some(SyncRequestCounter::Basic(basic)),
-                        _ => None,
-                    })
-            });
-
-            if counter != state.sync_counter {
-                state.sync_counter = counter;
-                self.destroy_sync_alarm(&mut state);
-            }
-
-            if let Err(err) = self.init_sync_alarm(&mut state) {
+        let counter = properties
+            .counter
+            .filter(|_| state.protocols.contains(&WMProtocol::NetWmSyncRequest));
+        let new = counter.map(|(counter, _)| counter);
+        if new != state.sync_counter {
+            state.sync_counter = new;
+            self.destroy_sync_alarm(&mut state);
+        }
+        if let Some((counter, value)) = counter {
+            if let Err(err) = self.init_sync_alarm(&mut state, counter, value) {
+                warn!("Unable to follow the sync counter of a window: {err}");
                 state.sync_counter = None;
-                match err {
-                    ReplyOrIdError::ConnectionError(err) => Err(err),
-                    _ => Err(ConnectionError::UnknownError),
-                }
-            } else {
-                Ok(())
             }
-        } else {
-            state.sync_counter = None;
-            let _ = self.init_sync_alarm(&mut state);
-            Ok(())
         }
     }
 
-    fn update_transient_for(&self) -> Result<(), ConnectionError> {
-        let conn = self.conn.upgrade().ok_or(ConnectionError::UnknownError)?;
-        let reply = match conn
-            .get_property(
-                false,
-                self.window,
-                AtomEnum::WM_TRANSIENT_FOR,
-                AtomEnum::WINDOW,
-                0,
-                2048,
-            )?
-            .reply_unchecked()
-        {
-            Ok(Some(reply)) => reply,
-            Ok(None) | Err(ConnectionError::ParseError(_)) => return Ok(()),
-            Err(err) => return Err(err),
-        };
-        let window = reply
-            .value32()
-            .and_then(|mut iter| iter.next())
-            .filter(|w| *w != 0);
-
-        let mut state = self.state.lock().unwrap();
-        state.transient_for = window;
-        Ok(())
+    fn update_transient_for(&self, properties: &Properties) {
+        if let Some(reply) = properties.get(AtomEnum::WM_TRANSIENT_FOR) {
+            let window = reply.value32().and_then(|mut windows| windows.next());
+            self.state.lock().unwrap().transient_for = window.filter(|window| *window != 0);
+        }
     }
 
-    fn update_title(&self) -> Result<(), ConnectionError> {
+    fn update_title(&self, properties: &Properties) {
         let title = self
-            .read_window_property_string(self.atoms._NET_WM_NAME)?
-            .or(self.read_window_property_string(AtomEnum::WM_NAME)?)
+            .property_string(properties, self.atoms._NET_WM_NAME)
+            .or_else(|| self.property_string(properties, AtomEnum::WM_NAME))
             .unwrap_or_default();
-
-        let mut state = self.state.lock().unwrap();
-        state.title = title;
-        Ok(())
+        self.state.lock().unwrap().title = title;
     }
 
-    fn update_net_window_type(&self) -> Result<(), ConnectionError> {
-        let conn = self.conn.upgrade().ok_or(ConnectionError::UnknownError)?;
-        let atoms = match conn
-            .get_property(
-                false,
-                self.window,
-                self.atoms._NET_WM_WINDOW_TYPE,
-                AtomEnum::ATOM,
-                0,
-                1024,
-            )?
-            .reply_unchecked()
-        {
-            Ok(atoms) => atoms,
-            Err(ConnectionError::ParseError(_)) => return Ok(()),
-            Err(err) => return Err(err),
-        };
-
-        let mut state = self.state.lock().unwrap();
-        state.window_type = atoms
-            .and_then(|atoms| Some(atoms.value32()?.collect::<Vec<_>>()))
+    fn update_net_window_type(&self, properties: &Properties) {
+        self.state.lock().unwrap().window_type = properties
+            .get(self.atoms._NET_WM_WINDOW_TYPE)
+            .and_then(|reply| Some(reply.value32()?.collect::<Vec<_>>()))
             .unwrap_or_default();
-        Ok(())
     }
 
-    fn read_window_property_string(&self, atom: impl Into<Atom>) -> Result<Option<String>, ConnectionError> {
-        let conn = self.conn.upgrade().ok_or(ConnectionError::UnknownError)?;
-        let reply = match conn
-            .get_property(false, self.window, atom, AtomEnum::ANY, 0, 2048)?
-            .reply_unchecked()
-        {
-            Ok(Some(reply)) => reply,
-            Ok(None) | Err(ConnectionError::ParseError(_)) => return Ok(None),
-            Err(err) => return Err(err),
-        };
-        let Some(bytes) = reply.value8() else {
-            return Ok(None);
-        };
-        let bytes = bytes.collect::<Vec<u8>>();
-
+    fn property_string(&self, properties: &Properties, atom: impl Into<Atom>) -> Option<String> {
+        let reply = properties.get(atom)?;
+        let bytes = reply.value8()?.collect::<Vec<u8>>();
         match reply.type_ {
-            x if x == AtomEnum::STRING.into() => Ok(Some(WINDOWS_1252.decode(&bytes).0.to_string())),
-            x if x == self.atoms.UTF8_STRING => Ok(String::from_utf8(bytes).ok()),
-            _ => Ok(None),
+            x if x == AtomEnum::STRING.into() => Some(WINDOWS_1252.decode(&bytes).0.to_string()),
+            x if x == self.atoms.UTF8_STRING => String::from_utf8(bytes).ok(),
+            _ => None,
         }
-    }
-
-    fn read_window_property_u32(&self, atom: impl Into<Atom>) -> Result<Option<u32>, ConnectionError> {
-        let conn = self.conn.upgrade().ok_or(ConnectionError::UnknownError)?;
-        let reply = match conn
-            .get_property(false, self.window, atom, AtomEnum::CARDINAL, 0, 1)?
-            .reply_unchecked()
-        {
-            Ok(Some(reply)) => reply,
-            Ok(None) | Err(ConnectionError::ParseError(_)) => return Ok(None),
-            Err(err) => return Err(err),
-        };
-
-        if let Some(mut value32) = reply.value32() {
-            if let Some(value) = value32.next() {
-                return Ok(Some(value));
-            }
-        }
-
-        Ok(None)
     }
 
     /// Retrieve user_data associated with this X11 window
@@ -2270,36 +2066,21 @@ impl X11Surface {
 
     /// Get the client PID associated with the X11 window.
     pub fn get_client_pid(&self) -> Result<u32, Box<dyn std::error::Error>> {
-        if let Some(connection) = self.conn.upgrade() {
-            let window = self.window;
-
-            match query_client_ids(
-                &connection,
-                &[ClientIdSpec {
-                    client: window,
-                    mask: x11rb::protocol::res::ClientIdMask::LOCAL_CLIENT_PID,
-                }],
-            ) {
-                Ok(cookie) => {
-                    let reply = cookie.reply()?;
-
-                    if let Some(id_value) = reply.ids.first() {
-                        if let Some(pid) = id_value.value.first().copied() {
-                            return Ok(pid);
-                        } else {
-                            return Err(Box::new(std::io::Error::new(
-                                std::io::ErrorKind::NotFound,
-                                "No matching client ID found",
-                            )));
-                        }
-                    }
-                }
-                Err(_) => {
-                    return Ok(0);
-                }
-            }
-        }
-        Ok(0)
+        let Some(conn) = self.conn.upgrade() else {
+            return Ok(0);
+        };
+        let spec = ClientIdSpec {
+            client: self.window,
+            mask: x11rb::protocol::res::ClientIdMask::LOCAL_CLIENT_PID,
+        };
+        let ids = ask(&conn, move |conn| -> Result<_, ReplyError> {
+            Ok(query_client_ids(conn, &[spec])?.reply()?.ids)
+        });
+        let ids = ids.unwrap_or_else(|| Err(no_answer().into()))?;
+        let pid = ids.first().and_then(|id| id.value.first().copied());
+        pid.ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::NotFound, "No matching client ID found").into()
+        })
     }
 
     /// Returns the topmost (sub-)surface under a given position of the surface.
@@ -2783,47 +2564,26 @@ impl WaylandFocus for X11Surface {
     }
 }
 
-fn fetch_opaque_regions(
-    conn: &Arc<RustConnection>,
-    window: X11Window,
-    property_atom: Atom,
-    client_scale: Option<&Arc<AtomicF64>>,
-) -> Result<Option<RegionAttributes>, ConnectionError> {
-    let reply = conn
-        .get_property(false, window, property_atom, AtomEnum::CARDINAL, 0, u32::MAX)?
-        .reply_unchecked()?;
+fn property_u32(properties: &Properties, atom: Atom) -> Option<u32> {
+    properties.get(atom)?.value32()?.next()
+}
 
-    let opaque_region = reply
-        .and_then(|reply| {
-            reply.value32().map(|values| {
-                let client_scale = client_scale
-                    .as_ref()
-                    .map(|s| s.load(Ordering::Acquire))
-                    .unwrap_or(1.);
-
-                values
-                    .collect::<Vec<_>>()
-                    .as_chunks::<4>()
-                    .0
-                    .iter()
-                    .flat_map(|rect_values| {
-                        let phys_rect = Rectangle::<i32, Physical>::new(
-                            (rect_values[0] as i32, rect_values[1] as i32).into(),
-                            ((rect_values[2] as i32).max(0), (rect_values[3] as i32).max(0)).into(),
-                        );
-                        if phys_rect.is_empty() {
-                            None
-                        } else {
-                            Some((
-                                RectangleKind::Add,
-                                phys_rect.to_f64().to_logical(client_scale).to_i32_round::<i32>(),
-                            ))
-                        }
-                    })
-                    .collect::<Vec<_>>()
+fn opaque_region(reply: &GetPropertyReply, client_scale: f64) -> Option<RegionAttributes> {
+    let values = reply.value32()?.collect::<Vec<_>>();
+    let rects = values
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .filter_map(|rect_values| {
+            let phys_rect = Rectangle::<i32, Physical>::new(
+                (rect_values[0] as i32, rect_values[1] as i32).into(),
+                ((rect_values[2] as i32).max(0), (rect_values[3] as i32).max(0)).into(),
+            );
+            (!phys_rect.is_empty()).then(|| {
+                let rect = phys_rect.to_f64().to_logical(client_scale).to_i32_round::<i32>();
+                (RectangleKind::Add, rect)
             })
         })
-        .map(|rects| RegionAttributes { rects });
-
-    Ok(opaque_region)
+        .collect();
+    Some(RegionAttributes { rects })
 }
