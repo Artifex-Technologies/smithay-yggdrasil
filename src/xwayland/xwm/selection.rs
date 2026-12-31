@@ -18,13 +18,12 @@ use x11rb::{
             WindowClass,
         },
     },
-    rust_connection::RustConnection,
     wrapper::ConnectionExt as _,
 };
 
 use crate::{
     wayland::selection::SelectionTarget,
-    xwayland::xwm::{Atoms, OwnedX11Window},
+    xwayland::xwm::{Atoms, OwnedX11Window, connection::RustConnection},
 };
 
 // copied from wlroots - docs say "maximum size can vary widely depending on the implementation"
@@ -69,7 +68,7 @@ impl fmt::Debug for IncomingTransfer {
 }
 
 impl IncomingTransfer {
-    pub fn read_selection_prop(&mut self, reply: GetPropertyReply) {
+    pub fn read_selection_prop(&mut self, reply: &GetPropertyReply) {
         self.source_data.extend(&reply.value)
     }
 
@@ -254,12 +253,6 @@ impl XWmSelection {
         self.pending_transfers.lock().unwrap().clear();
     }
 
-    pub fn has_window(&self, window: &X11Window) -> bool {
-        self.window == *window
-            || self.incoming.contains_key(window)
-            || self.pending_transfers.lock().unwrap().contains_key(window)
-    }
-
     pub fn type_(&self) -> Option<SelectionTarget> {
         match self.atom {
             x if x == self.atoms.CLIPBOARD => Some(SelectionTarget::Clipboard),
@@ -357,31 +350,26 @@ pub enum IncomingAction {
     WaitForWritable,
 }
 
-pub fn write_selection_callback(
-    fd: BorrowedFd<'_>,
-    conn: &RustConnection,
-    atoms: &Atoms,
-    transfer: &mut IncomingTransfer,
-) -> Result<IncomingAction, ReplyOrIdError> {
+pub fn write_selection_callback(fd: BorrowedFd<'_>, transfer: &mut IncomingTransfer) -> IncomingAction {
     match transfer.write_selection(fd) {
         Ok(true) => {
             if transfer.incr {
-                conn.delete_property(*transfer.window, atoms._WL_SELECTION)?;
-                Ok(IncomingAction::WaitForProperty)
+                // The property was deleted as it was read, so the owner sends the next part
+                IncomingAction::WaitForProperty
             } else {
                 debug!(?transfer, "Non-Incr Transfer complete!");
-                Ok(IncomingAction::Done)
+                IncomingAction::Done
             }
         }
-        Ok(false) => Ok(IncomingAction::WaitForWritable),
+        Ok(false) => IncomingAction::WaitForWritable,
         Err(err) => {
             warn!(?err, "Transfer errored");
             if transfer.incr {
                 // even if it failed, we still need to drain the incr transfer
-                conn.delete_property(*transfer.window, atoms._WL_SELECTION)?;
-                Ok(IncomingAction::WaitForProperty)
+                transfer.source_data = Vec::new();
+                IncomingAction::WaitForProperty
             } else {
-                Ok(IncomingAction::Done)
+                IncomingAction::Done
             }
         }
     }

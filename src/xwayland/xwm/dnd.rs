@@ -21,7 +21,7 @@ use wayland_server::{DisplayHandle, Resource};
 use x11rb::{
     CURRENT_TIME,
     connection::Connection as _,
-    errors::{ConnectionError, ReplyOrIdError},
+    errors::{ConnectionError, ReplyError, ReplyOrIdError},
     protocol::{
         sync::{Alarm, ConnectionExt as _, Counter, CreateAlarmAux, Int64, TESTTYPE, VALUETYPE},
         xfixes::SelectionNotifyEvent,
@@ -30,7 +30,6 @@ use x11rb::{
             CreateWindowAux, EventMask, PropMode, Screen, StackMode, Window as X11Window, WindowClass,
         },
     },
-    rust_connection::RustConnection,
     wrapper::ConnectionExt as _,
 };
 
@@ -46,7 +45,12 @@ use crate::{
     wayland::seat::WaylandFocus,
     xwayland::{
         X11Surface, XWaylandClientData, XwmHandler,
-        xwm::{Atoms, OwnedX11Window, XwmId, atom_from_mime, mime_from_atom, selection::XWmSelection},
+        xwm::{
+            Atoms, OwnedX11Window, XwmId, atoms_from_mimes,
+            connection::{RustConnection, ask},
+            request_selection,
+            selection::XWmSelection,
+        },
     },
 };
 
@@ -251,16 +255,6 @@ impl XWmDnd {
         } else {
             self.disarm_drop_timeout();
         }
-    }
-
-    pub fn has_window(&self, window: &X11Window) -> bool {
-        if let Some(drag) = self.active_drag.as_ref() {
-            if drag.target == *window {
-                return true;
-            }
-        }
-
-        self.selection.has_window(window)
     }
 
     pub fn xfixes_selection_notify<D>(
@@ -603,7 +597,8 @@ impl XWmDnd {
         }
     }
 
-    pub fn handle_enter(&mut self, enter_msg: ClientMessageData) -> Result<(), ReplyOrIdError> {
+    /// `mime_types` are `None`, if the source said it has a list of them and has none.
+    pub fn handle_enter(&mut self, enter_msg: ClientMessageData, mime_types: Option<Vec<String>>) {
         if let Some(drag) = self.active_drag.as_mut() {
             let mut drag_state = drag.state.lock().unwrap();
             let data = enter_msg.as_data32();
@@ -614,54 +609,24 @@ impl XWmDnd {
                     "Received XdndEnter from unknown source (got: {}, state: {:?}), ignoring..",
                     data[0], drag_state.source
                 );
-                return Ok(());
+                return;
             }
             drag_state.source = Some(data[0]);
-            let source = data[0];
 
             let version = data[1] >> 24;
             if version > DND_VERSION {
                 warn!("New unsupported XDND version: {}", data[1]);
-                return Ok(());
+                return;
             }
 
-            // get types
-            let mimes = if (data[1] & 1) == 0 {
-                (2..5)
-                    .flat_map(|i| {
-                        mime_from_atom(data[i], &self.selection.conn, &self.selection.atoms).transpose()
-                    })
-                    .collect::<Result<Vec<_>, _>>()?
-            } else {
-                let reply = self
-                    .selection
-                    .conn
-                    .get_property(
-                        false,
-                        source,
-                        self.selection.atoms.XdndTypeList,
-                        AtomEnum::ANY,
-                        0,
-                        0x1fffffff,
-                    )?
-                    .reply()?;
-                let Some(values) = reply.value32() else {
-                    return Ok(());
-                };
-
-                values
-                    .flat_map(|atom| {
-                        mime_from_atom(atom, &self.selection.conn, &self.selection.atoms).transpose()
-                    })
-                    .collect::<Result<Vec<_>, _>>()?
+            let Some(mime_types) = mime_types else {
+                return;
             };
 
             drag_state.x11 = X11State::Active;
-            drag_state.metadata.mime_types = mimes;
+            drag_state.metadata.mime_types = mime_types;
             drag_state.version = version;
         }
-
-        Ok(())
     }
 
     pub fn handle_position(&mut self, pos_msg: ClientMessageData) -> Result<(), ReplyOrIdError> {
@@ -719,25 +684,19 @@ impl XWmDnd {
                     unreachable!()
                 };
 
-                let Some(atom) = atom_from_mime(&mime_type, &self.selection.conn, &self.selection.atoms)?
-                else {
-                    warn!("Unable to determine atom for mime_type ({})", mime_type);
-                    return Ok(());
-                };
-
                 drag.pending_transfers
                     .lock()
                     .unwrap()
                     .insert(*drag.target, (drag.target.clone(), fd));
 
-                self.selection.conn.convert_selection(
+                request_selection(
+                    &self.selection.conn,
+                    &self.selection.atoms,
                     drag.owner,
                     self.selection.atoms.XdndSelection,
-                    atom,
-                    self.selection.atoms._WL_SELECTION,
+                    mime_type,
                     drag_state.last_timestamp.unwrap(),
-                )?;
-                self.selection.conn.flush()?;
+                );
             }
         }
         Ok(())
@@ -830,22 +789,14 @@ impl XWmDnd {
                     .unwrap()
                     .insert(*drag.target, (drag.target.clone(), fd));
 
-                let Some(atom) = atom_from_mime(&mime_type, &self.selection.conn, &self.selection.atoms)?
-                else {
-                    warn!("Unable to determine atom for mime_type ({})", mime_type);
-
-                    failed()?;
-                    return Ok(());
-                };
-
-                conn.convert_selection(
+                request_selection(
+                    conn,
+                    atoms,
                     drag.owner,
                     atoms.XdndSelection,
-                    atom,
-                    atoms._WL_SELECTION,
+                    mime_type,
                     state.last_timestamp.unwrap_or(x11rb::CURRENT_TIME),
-                )?;
-                conn.flush()?;
+                );
             }
 
             state.x11 = X11State::Dropped;
@@ -1005,27 +956,19 @@ impl Source for XwmDndSource {
             trace!("XDND Transfer from xwayland -> wayland");
 
             if let Some(timestamp) = state.last_timestamp {
-                let Ok(Some(atom)) = atom_from_mime(mime_type, &conn, &self.atoms) else {
-                    warn!("Unable to determine atom for mime_type ({})", mime_type);
-                    return;
-                };
-
                 self.pending_transfers
                     .lock()
                     .unwrap()
                     .insert(*self.target, (self.target.clone(), fd));
 
-                if let Err(err) = conn.convert_selection(
+                request_selection(
+                    &conn,
+                    &self.atoms,
                     *self.target,
                     self.atoms.XdndSelection,
-                    atom,
-                    self.atoms._WL_SELECTION,
+                    mime_type.to_string(),
                     timestamp,
-                ) {
-                    warn!("Failed to request selection for Dnd drop: {:?}", err);
-                    self.pending_transfers.lock().unwrap().remove(&self.target);
-                    return;
-                }
+                );
             } else {
                 state.wayland = WlState::GotFd(mime_type.to_string(), fd);
             }
@@ -1177,6 +1120,30 @@ fn get_proxy_window(
     Ok(None)
 }
 
+/// The window that takes the messages of a drag for `window`, if it is another one, and the version of the protocol
+/// it has. `None` if it takes no drags.
+fn get_dnd_version(
+    window: X11Window,
+    conn: &impl ConnectionExt,
+    atoms: &Atoms,
+) -> Result<Option<(Option<X11Window>, u32)>, ReplyError> {
+    let proxy = get_proxy_window(window, conn, atoms)?;
+    let aware = conn
+        .get_property(
+            false,
+            proxy.unwrap_or(window),
+            atoms.XdndAware,
+            AtomEnum::ANY,
+            0,
+            1,
+        )?
+        .reply()?;
+    let version = aware.value32().and_then(|mut version| version.next());
+    Ok(version
+        .filter(|_| aware.type_ == AtomEnum::ATOM.into())
+        .map(|version| (proxy, version)))
+}
+
 impl<D: XwmHandler + SeatHandler> DndFocus<D> for X11Surface {
     type OfferData<S>
         = XwmOfferData<S>
@@ -1220,32 +1187,17 @@ impl<D: XwmHandler + SeatHandler> DndFocus<D> for X11Surface {
                     .ok()?;
             }
 
-            let proxy = get_proxy_window(self.window_id(), &xwm.conn, &self.atoms).ok()?;
-            let proxy_or_window = proxy.unwrap_or(self.window_id());
-
-            let prop = xwm
-                .conn
-                .get_property(false, proxy_or_window, self.atoms.XdndAware, AtomEnum::ANY, 0, 1)
-                .ok()?
-                .reply()
-                .ok()?;
-            if prop.type_ != AtomEnum::ATOM.into() {
-                return None;
-            }
-            let client_ver = prop.value32()?.next()?;
+            let (window, atoms) = (self.window_id(), self.atoms);
+            let (proxy, client_ver) =
+                ask(&xwm.conn, move |conn| get_dnd_version(window, conn, &atoms))?.ok()??;
+            let proxy_or_window = proxy.unwrap_or(window);
             if client_ver < MIN_DND_VERSION {
                 return None;
             }
             let version = client_ver.min(DND_VERSION);
 
             let metadata = source.metadata()?;
-            let mime_types = metadata
-                .mime_types
-                .iter()
-                .filter_map(|mime| atom_from_mime(mime, &xwm.conn, &xwm.atoms).transpose())
-                .collect::<Result<Vec<_>, _>>()
-                .inspect_err(|err| warn!("Failed to convert mime types: {:?}", err))
-                .ok()?;
+            let mime_types = atoms_from_mimes(&metadata.mime_types, &xwm.conn, &xwm.atoms)?;
 
             // A drop still waiting for its target's XdndFinished is over: XdndSelection serves this offer
             // from here on, so that target could no longer get its own data. It ends before this offer's

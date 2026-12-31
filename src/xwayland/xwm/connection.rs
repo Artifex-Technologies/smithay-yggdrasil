@@ -1,0 +1,326 @@
+//! The window manager's connection to Xwayland, on which an X server that hangs does not hold up the compositor
+//!
+//! The compositor's loop never waits here for the X server to take a request, and for an answer it waits for
+//! [`ANSWER_WAIT`] at most (see [`ask`]). What the events need to be handled is fetched on the thread that
+//! reads them (see [`events`](super::events)).
+//!
+//! Only `X11Wm::start_wm` still waits for as long as it takes. (And whatever needs a new id, once x11rb used up
+//! the range of the connection: about two million of them.)
+
+use std::{
+    collections::VecDeque,
+    io::{ErrorKind, Result as IoResult},
+    os::fd::OwnedFd,
+    sync::{
+        Arc, Condvar, Mutex,
+        atomic::{AtomicUsize, Ordering},
+        mpsc,
+    },
+    thread,
+    time::Duration,
+};
+
+use rustix::{net::Shutdown, process::Signal};
+use tracing::error;
+use x11rb::{
+    errors::ConnectionError,
+    protocol::xproto::ConnectionExt as _,
+    rust_connection::{DefaultStream, PollMode, Stream},
+    utils::RawFdContainer,
+};
+
+pub(super) type RustConnection = x11rb::rust_connection::RustConnection<PatientStream>;
+
+/// How long the compositor waits for the answer to a question
+const ANSWER_WAIT: Duration = Duration::from_millis(100);
+
+/// Bytes of requests kept for an X server that does not take them.
+///
+/// A window that is moved needs about half a kilobyte for each step. So this lasts for a minute of moving
+/// one without a pause, with a mouse that reports a thousand times a second.
+const MAX_BACKLOG: usize = 32 * 1024 * 1024;
+
+/// A stream to the X server that takes every request at once
+///
+/// It keeps what the socket does not take, and a thread sends that, in the order it came. x11rb waits for the
+/// socket instead, and one that is not read is full after a few dozen small requests.
+///
+/// Nothing is ever left out of what is sent, as the X server would do something else then. So once more than
+/// [`MAX_BACKLOG`] is waiting, Xwayland counts as gone: it is killed and the connection is closed, as if it had
+/// ended by itself.
+#[derive(Debug)]
+pub(super) struct PatientStream {
+    shared: Arc<Shared>,
+    questions: Questions,
+}
+
+#[derive(Debug)]
+struct Shared {
+    stream: DefaultStream,
+    /// The process at the other end, if it is known
+    server: Option<OwnedFd>,
+    backlog: Mutex<Backlog>,
+    changed: Condvar,
+}
+
+#[derive(Debug, Default)]
+struct Backlog {
+    bytes: VecDeque<u8>,
+    closed: bool,
+}
+
+impl PatientStream {
+    pub(super) fn new(stream: DefaultStream, server: Option<OwnedFd>) -> IoResult<Self> {
+        let questions = Questions::new()?;
+        let shared = Arc::new(Shared {
+            stream,
+            server,
+            backlog: Mutex::default(),
+            changed: Condvar::new(),
+        });
+        let writer = shared.clone();
+        thread::Builder::new()
+            .name("xwm-requests".into())
+            .spawn(move || writer.send_backlog())?;
+        Ok(PatientStream { shared, questions })
+    }
+
+    /// Closes the connection. Whoever waits for something on it gets an error.
+    pub(super) fn close(&self) {
+        self.shared.close(&mut self.shared.backlog.lock().unwrap());
+    }
+
+    /// Returns whether the X server owes an answer to a question the compositor no longer waits for
+    pub(super) fn is_silent(&self) -> bool {
+        self.questions.unanswered.load(Ordering::Acquire) > 0
+    }
+}
+
+impl Drop for PatientStream {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
+impl Shared {
+    fn close(&self, backlog: &mut Backlog) {
+        backlog.closed = true;
+        backlog.bytes = VecDeque::new();
+        let _ = rustix::net::shutdown(&self.stream, Shutdown::Both);
+        self.changed.notify_all();
+    }
+
+    fn send_backlog(&self) {
+        let mut backlog = self.backlog.lock().unwrap();
+        while !backlog.closed {
+            if backlog.bytes.is_empty() {
+                // It may have been large
+                backlog.bytes = VecDeque::new();
+                backlog = self.changed.wait(backlog).unwrap();
+                continue;
+            }
+            drop(backlog);
+            let writable = self.stream.poll(PollMode::Writable);
+            backlog = self.backlog.lock().unwrap();
+            let sent = writable.and_then(|_| self.stream.write(backlog.bytes.as_slices().0, &mut Vec::new()));
+            match sent {
+                Ok(sent) => drop(backlog.bytes.drain(..sent)),
+                Err(err) if matches!(err.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => {}
+                // The thread that reads the events is told as well
+                Err(_) => self.close(&mut backlog),
+            }
+        }
+    }
+}
+
+impl Stream for PatientStream {
+    fn poll(&self, mode: PollMode) -> IoResult<()> {
+        // It is always writable
+        if mode.writable() {
+            return Ok(());
+        }
+        self.shared.stream.poll(mode)
+    }
+
+    fn read(&self, buf: &mut [u8], fd_storage: &mut Vec<RawFdContainer>) -> IoResult<usize> {
+        self.shared.stream.read(buf, fd_storage)
+    }
+
+    fn write(&self, buf: &[u8], fds: &mut Vec<RawFdContainer>) -> IoResult<usize> {
+        let mut backlog = self.shared.backlog.lock().unwrap();
+        if backlog.closed {
+            return Err(ErrorKind::BrokenPipe.into());
+        }
+        if backlog.bytes.is_empty() {
+            match self.shared.stream.write(buf, fds) {
+                Err(err) if err.kind() == ErrorKind::WouldBlock => {}
+                result => return result,
+            }
+        }
+        if !fds.is_empty() {
+            // No request of the window manager has one
+            return Err(ErrorKind::Unsupported.into());
+        }
+        if backlog.bytes.len() + buf.len() > MAX_BACKLOG {
+            error!("Xwayland does not take any requests, ending it");
+            if let Some(server) = &self.shared.server {
+                // It would keep its display otherwise: it does not see that the connection is closed
+                let _ = rustix::process::pidfd_send_signal(server, Signal::KILL);
+            }
+            self.shared.close(&mut backlog);
+            return Err(ErrorKind::TimedOut.into());
+        }
+        backlog.bytes.extend(buf);
+        self.shared.changed.notify_all();
+        Ok(buf.len())
+    }
+}
+
+type Question = Box<dyn FnOnce() + Send>;
+
+/// The thread that waits for the answers the compositor's loop asks for
+#[derive(Debug)]
+struct Questions {
+    questions: mpsc::Sender<Question>,
+    unanswered: Arc<AtomicUsize>,
+}
+
+impl Questions {
+    fn new() -> IoResult<Self> {
+        let (questions, receiver) = mpsc::channel::<Question>();
+        thread::Builder::new()
+            .name("xwm-questions".into())
+            .spawn(move || receiver.into_iter().for_each(|question| question()))?;
+        Ok(Questions {
+            questions,
+            unanswered: Arc::default(),
+        })
+    }
+
+    /// Asks, and returns where the answer will be.
+    fn put<T: Send + 'static>(&self, question: impl FnOnce() -> T + Send + 'static) -> mpsc::Receiver<T> {
+        let (sender, answer) = mpsc::sync_channel(1);
+        let unanswered = self.unanswered.clone();
+        unanswered.fetch_add(1, Ordering::AcqRel);
+        let _ = self.questions.send(Box::new(move || {
+            let answer = question();
+            unanswered.fetch_sub(1, Ordering::AcqRel);
+            let _ = sender.send(answer);
+        }));
+        answer
+    }
+}
+
+/// Asks the X server something the compositor needs to know at once.
+///
+/// This is `None`, if there is no answer after [`ANSWER_WAIT`]. Until the X server gave that answer all
+/// further questions are not asked and `None` right away, so that not every one of them holds up the
+/// compositor.
+pub(super) fn ask<T: Send + 'static>(
+    conn: &Arc<RustConnection>,
+    question: impl FnOnce(&Arc<RustConnection>) -> T + Send + 'static,
+) -> Option<T> {
+    if conn.stream().is_silent() {
+        return None;
+    }
+    insist(conn, question)
+}
+
+/// Like [`ask`], for a question that does something as well: the X server gets it in any case, only later if
+/// it does not answer.
+pub(super) fn insist<T: Send + 'static>(
+    conn: &Arc<RustConnection>,
+    question: impl FnOnce(&Arc<RustConnection>) -> T + Send + 'static,
+) -> Option<T> {
+    let silent = conn.stream().is_silent();
+    let connection = conn.clone();
+    let answer = conn.stream().questions.put(move || question(&connection));
+    if silent {
+        return None;
+    }
+    answer.recv_timeout(ANSWER_WAIT).ok()
+}
+
+/// Lets further questions go unanswered right away, until the X server answers this one.
+pub(super) fn probe(conn: &Arc<RustConnection>) {
+    let connection = conn.clone();
+    conn.stream()
+        .questions
+        .put(move || connection.get_input_focus().map(|cookie| cookie.reply()).is_ok());
+}
+
+/// The error for a question without an answer
+pub(super) fn no_answer() -> ConnectionError {
+    ConnectionError::IoError(ErrorKind::TimedOut.into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{io::Read, os::unix::net::UnixStream, time::Instant};
+
+    fn stream() -> (PatientStream, UnixStream) {
+        let (ours, theirs) = UnixStream::pair().unwrap();
+        let stream = DefaultStream::from_unix_stream(ours).unwrap().0;
+        (PatientStream::new(stream, None).unwrap(), theirs)
+    }
+
+    #[test]
+    fn requests_nobody_reads_are_kept_in_order() {
+        let (stream, mut server) = stream();
+        let start = Instant::now();
+        let requests = (0..400_000u32).flat_map(u32::to_ne_bytes).collect::<Vec<_>>();
+        for request in requests.chunks(500) {
+            stream.poll(PollMode::ReadAndWritable).unwrap();
+            assert_eq!(stream.write(request, &mut Vec::new()).unwrap(), request.len());
+        }
+        assert!(start.elapsed() < Duration::from_secs(5));
+
+        let mut received = vec![0; requests.len()];
+        server.read_exact(&mut received).unwrap();
+        assert!(received == requests);
+        // and what comes later is sent as well
+        stream.write(b"more", &mut Vec::new()).unwrap();
+        let mut more = [0; 4];
+        server.read_exact(&mut more).unwrap();
+        assert_eq!(&more, b"more");
+    }
+
+    #[test]
+    fn too_many_requests_nobody_reads_close_the_connection() {
+        let (stream, _server) = stream();
+        let request = vec![0; 1024 * 1024];
+        let sent = (0..64).take_while(|_| stream.write(&request, &mut Vec::new()).is_ok());
+        assert!((32..=33).contains(&sent.count()));
+        assert!(stream.write(b"more", &mut Vec::new()).is_err());
+        // whoever reads the events is told
+        stream.poll(PollMode::Readable).unwrap();
+        assert_eq!(stream.read(&mut [0; 4], &mut Vec::new()).unwrap(), 0);
+    }
+
+    #[test]
+    fn a_connection_that_is_closed_ends_a_wait() {
+        let (stream, _server) = stream();
+        thread::scope(|threads| {
+            let reader = threads.spawn(|| {
+                stream.poll(PollMode::Readable).unwrap();
+                stream.read(&mut [0; 4], &mut Vec::new()).unwrap()
+            });
+            stream.close();
+            assert_eq!(reader.join().unwrap(), 0);
+        });
+    }
+
+    #[test]
+    fn questions_are_answered_in_order() {
+        let questions = Questions::new().unwrap();
+        let (go, wait) = mpsc::channel::<()>();
+        let first = questions.put(move || wait.recv().is_ok());
+        let second = questions.put(|| 2);
+        assert!(first.recv_timeout(Duration::from_millis(20)).is_err());
+        assert_eq!(questions.unanswered.load(Ordering::Acquire), 2);
+        go.send(()).unwrap();
+        assert_eq!((first.recv(), second.recv()), (Ok(true), Ok(2)));
+        assert_eq!(questions.unanswered.load(Ordering::Acquire), 0);
+    }
+}

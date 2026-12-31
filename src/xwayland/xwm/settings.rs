@@ -9,11 +9,10 @@ use x11rb::{
     connection::Connection,
     errors::{ConnectionError, ReplyOrIdError},
     protocol::xproto::{ConnectionExt as _, PropMode, Window, WindowClass},
-    rust_connection::RustConnection,
     wrapper::ConnectionExt as _,
 };
 
-use crate::xwayland::xwm::OwnedX11Window;
+use crate::xwayland::xwm::{OwnedX11Window, connection::RustConnection};
 
 #[derive(Debug)]
 pub(super) struct XSettings {
