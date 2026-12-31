@@ -493,12 +493,9 @@ impl Frame for PixmanFrame<'_, '_> {
 
         let (src_x, src_y, dest_x, dest_y, width, height, transform) =
             if image_transform != Transform::Normal || scale != Scale::from(1f64) {
+                // only the destination is composited: with its offset in the transform, that offset times the scale would
+                // overflow pixman's 16.16 fixed point numbers for a big source in a small destination far from the origin
                 let mut transform = pixman::Transform::identity();
-
-                // compensate for offset
-                transform = transform
-                    .translate(-dst.loc.x, -dst.loc.y, false)
-                    .ok_or(PixmanError::Unsupported)?;
 
                 // scale to src image size
                 transform = transform
@@ -537,10 +534,10 @@ impl Frame for PixmanFrame<'_, '_> {
                 (
                     0,
                     0,
-                    0,
-                    0,
-                    target_image.width() as i32,
-                    target_image.height() as i32,
+                    dst.loc.x,
+                    dst.loc.y,
+                    dst.size.w,
+                    dst.size.h,
                     Some(transform),
                 )
             } else {
@@ -1402,5 +1399,89 @@ mod tests {
 
         assert!(renderer.dmabuf_cache.is_empty());
         assert!(renderer.buffers.is_empty());
+    }
+
+    // Draws all of a picture of the size `source`, its own colour in each quarter, to `dst` of an output of the size `on`.
+    fn drawn(
+        source: (i32, i32),
+        on: (i32, i32),
+        dst: Rectangle<i32, Physical>,
+        src_transform: Transform,
+        output: Transform,
+    ) -> Vec<u32> {
+        let (w, h) = source;
+        let quarter = |i: i32| match (i % w < w / 2, i / w < h / 2) {
+            (true, true) => 0xffff0000u32,
+            (false, true) => 0xff00ff00,
+            (true, false) => 0xff0000ff,
+            (false, false) => 0xffffffff,
+        };
+        let pixels: Vec<u8> = (0..w * h).flat_map(|i| quarter(i).to_ne_bytes()).collect();
+        let mut renderer = PixmanRenderer::new().unwrap();
+        let texture = renderer
+            .import_memory(&pixels, DrmFourcc::Argb8888, source.into(), false)
+            .unwrap();
+        let mut image = pixman::Image::new(FormatCode::A8R8G8B8, on.0 as usize, on.1 as usize, true).unwrap();
+        {
+            let mut target = renderer.bind(&mut image).unwrap();
+            let mut frame = renderer.render(&mut target, on.into(), output).unwrap();
+            let src = Rectangle::from_size((w as f64, h as f64).into());
+            let damage = [Rectangle::from_size(dst.size)];
+            frame
+                .render_texture_from_to(&texture, src, dst, &damage, &[], src_transform, 1.0)
+                .unwrap();
+            let _ = frame.finish().unwrap();
+        }
+        // SAFETY: the image has this many pixels of four bytes without a gap, and lives to the end of this function
+        unsafe { std::slice::from_raw_parts(image.data(), (on.0 * on.1) as usize) }.to_vec()
+    }
+
+    #[test]
+    fn a_picture_is_scaled_down_far_from_the_origin() {
+        let dst = Rectangle::new((1058, 638).into(), (6, 6).into());
+        let pixels = drawn(
+            (1000, 600),
+            (1100, 700),
+            dst,
+            Transform::Normal,
+            Transform::Normal,
+        );
+        let at = |x: usize, y: usize| pixels[y * 1100 + x];
+        assert_eq!(
+            [at(1058, 638), at(1063, 638), at(1058, 643), at(1063, 643)],
+            [0xffff0000, 0xff00ff00, 0xff0000ff, 0xffffffff]
+        );
+        assert_eq!(pixels.iter().filter(|p| **p != 0).count(), 36);
+    }
+
+    #[test]
+    fn a_picture_is_the_same_wherever_it_is_drawn() {
+        use Transform::*;
+        let on = (110, 90);
+        let all = [
+            Normal, _90, _180, _270, Flipped, Flipped90, Flipped180, Flipped270,
+        ];
+        for (src_transform, output) in all.into_iter().flat_map(|s| all.map(|o| (s, o))) {
+            // smaller, bigger in one direction, and as it is
+            for size in [(20, 12), (30, 70), (60, 40)] {
+                let seen = |loc: (i32, i32)| -> Vec<u32> {
+                    let dst = Rectangle::new(loc.into(), size.into());
+                    let pixels = drawn((60, 40), on, dst, src_transform, output);
+                    let area = output.transform_size(Size::<i32, Physical>::from(on));
+                    let dst = output.transform_rect_in(dst, &area);
+                    let rows = dst.loc.y..dst.loc.y + dst.size.h;
+                    let row = |y: i32| ((y * on.0 + dst.loc.x) as usize, dst.size.w as usize);
+                    rows.map(row)
+                        .flat_map(|(start, len)| pixels[start..start + len].to_vec())
+                        .collect()
+                };
+                let first = seen((0, 0));
+                assert!(
+                    first.iter().all(|p| *p != 0),
+                    "{src_transform:?} {output:?} {size:?}"
+                );
+                assert_eq!(first, seen((25, 17)), "{src_transform:?} {output:?} {size:?}");
+            }
+        }
     }
 }
